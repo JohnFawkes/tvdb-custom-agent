@@ -114,6 +114,7 @@ class Settings:
     imdb_refresh_hours: float = 24
     imdb_dataset_url: str = "https://datasets.imdbws.com/title.ratings.tsv.gz"
     tmdb_api_key: str | None = None  # optional: TMDB ratings and missing TMDB/IMDb ids
+    mdblist_api_key: str | None = None  # optional: Rotten Tomatoes scores via MDBList
     max_cast: int = 50
     match_min_score: int = 40
     match_max_results: int = 10
@@ -197,6 +198,7 @@ def build_settings(data: dict[str, Any], env: bool = True) -> Settings:
     s.imdb_refresh_hours = float(imdb.get("refresh_hours") or s.imdb_refresh_hours)
     s.imdb_dataset_url = imdb.get("dataset_url") or s.imdb_dataset_url
     s.tmdb_api_key = (data.get("tmdb") or {}).get("api_key") or None
+    s.mdblist_api_key = (data.get("mdblist") or {}).get("api_key") or None
     s.max_cast = int(defaults.get("max_cast") or s.max_cast)
     s.match_min_score = int(defaults.get("match_min_score", s.match_min_score))
     s.match_max_results = int(defaults.get("match_max_results") or s.match_max_results)
@@ -228,6 +230,7 @@ def build_settings(data: dict[str, Any], env: bool = True) -> Settings:
         if _env("IMDB_RATINGS") is not None:
             s.imdb_ratings = _bool(_env("IMDB_RATINGS"), True)
         s.tmdb_api_key = _env("TMDB_API_KEY") or s.tmdb_api_key
+        s.mdblist_api_key = _env("MDBLIST_API_KEY") or s.mdblist_api_key
         if _env("EPISODE_DETAILS") is not None:
             s.episode_details = _bool(_env("EPISODE_DETAILS"), True)
         if _env("THEME_MUSIC") is not None:

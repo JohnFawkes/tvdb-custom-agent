@@ -26,7 +26,10 @@ alternate DVD and alternate 2. You can choose the ordering **per library and per
   returns.
 - Ratings: IMDb ratings for shows and episodes from IMDb's free public dataset
   (no key needed). With an optional TMDB key you also get TMDB ratings, and any
-  TMDB/IMDb ids TheTVDB lacks are filled in.
+  TMDB/IMDb ids TheTVDB lacks are filled in. With an optional MDBList key, shows
+  get Rotten Tomatoes critic and audience scores with Plex's own icons: a fresh
+  tomato or green splat for critics, an upright or spilled popcorn bucket for
+  audiences.
 - Translations: follows `X-Plex-Language` (for example `de-DE`), with fallback
   languages for anything TVDB hasn't translated.
 - Episode orderings:
@@ -286,6 +289,7 @@ for every option.
 | `BUILTIN_PROFILES` | `true` | Expose `/profiles/<ordering>` for every TVDB ordering |
 | `THEME_MUSIC` | `true` | Add Plex's theme song URL for each show |
 | `IMDB_RATINGS` | `true` | IMDb ratings from IMDb's public dataset (`title.ratings.tsv.gz`, about 9 MB, refreshed daily, cached in `DATA_DIR/imdb`, about 14 MB of memory). Set to `false` to skip the download |
+| `MDBLIST_API_KEY` | | Optional. [MDBList](https://mdblist.com) API key (free account, *Preferences > API*, 1,000 requests a day). Adds Rotten Tomatoes Tomatometer and Popcornmeter scores to shows. Results are kept for a week in `DATA_DIR/mdblist.json` |
 | `TMDB_API_KEY` | | Optional. TMDB "API Read Access Token" (or v3 API key): adds TMDB ratings and fills in TMDB/IMDb ids TheTVDB lacks |
 | `EPISODE_DETAILS` | `true` | Fetch each episode's full TVDB record (cast, crew, IMDb/TMDB ids) when Plex loads a season. That is one TVDB call per episode, cached. Set to `false` to make fewer TVDB requests |
 | `CACHE_TTL` | `43200` | Seconds to cache TVDB responses |
@@ -348,7 +352,10 @@ first 20 items, as the Plex spec requires. `includeFields`, `excludeFields`,
 - **Missing ratings.** IMDb ratings need the IMDb id of the show or episode.
   TheTVDB has it for most shows and many episodes. Set `TMDB_API_KEY` to fill in
   the rest from TMDB, which also adds TMDB ratings. `/health` shows whether the
-  IMDb dataset has loaded.
+  IMDb dataset has loaded. Rotten Tomatoes scores need `MDBLIST_API_KEY`. They
+  are for shows only, because Rotten Tomatoes doesn't rate single episodes. Some
+  shows have only one of the two scores. If the log says the MDBList request
+  limit was reached, Rotten Tomatoes lookups pause and resume later.
 - **Seeing what Plex sends.** Set `LOG_LEVEL=DEBUG`. Every request is logged,
   including match bodies.
 
@@ -392,5 +399,7 @@ IMDb ratings come from IMDb's
 [non-commercial datasets](https://developer.imdb.com/non-commercial-datasets/),
 which are for personal and non-commercial use only.
 
-This project is not affiliated with Plex, TheTVDB, IMDb or TMDB. Follow TheTVDB's API terms
+Rotten Tomatoes scores come from [MDBList](https://mdblist.com).
+
+This project is not affiliated with Plex, TheTVDB, IMDb, TMDB, Rotten Tomatoes or MDBList. Follow TheTVDB's API terms
 for your key. Metadata and artwork belong to TheTVDB and its contributors.
