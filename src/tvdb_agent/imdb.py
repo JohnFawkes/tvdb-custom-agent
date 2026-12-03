@@ -87,7 +87,10 @@ class IMDbRatings:
     def loaded(self) -> bool:
         return len(self._keys) > 0
 
-    def __len__(self) -> int:
+    @property
+    def count(self) -> int:
+        # Deliberately not __len__: an object with len() 0 is falsy, and the
+        # agent tests "is this feature enabled" with the object itself.
         return len(self._keys)
 
     def rating(self, imdb_id: str | None) -> float | None:

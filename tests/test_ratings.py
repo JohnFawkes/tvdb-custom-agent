@@ -231,3 +231,23 @@ def test_tmdb_v3_key_and_bad_key(make_client):
 def test_ratings_off_by_default_in_tests(client):
     assert client.get("/health").json()["imdbRatings"] is None
     assert "Rating" not in one(client.get("/library/metadata/series-1000"))
+
+
+def test_feature_flags_do_not_depend_on_dataset_size(tmp_path, make_client, caplog):
+    # Regression: IMDbRatings used to define __len__, so it was falsy until the
+    # dataset loaded and the startup log said "IMDb dataset off".
+    assert bool(IMDbRatings(tmp_path)) is True
+    import logging
+
+    caplog.set_level(logging.INFO, logger="tvdb_agent")
+    c = make_client({"imdb": {"ratings": True}}, {"imdb_transport": FakeIMDb().transport})
+    assert "IMDb dataset on" in caplog.text
+    assert isinstance(c.get("/health").json()["imdbRatings"], dict)
+
+
+def test_tvdb_client_keeps_an_empty_cache_it_is_given():
+    from tvdb_agent.cache import TTLCache
+    from tvdb_agent.tvdb import TVDBClient
+
+    cache = TTLCache(max_entries=10)
+    assert TVDBClient("k", cache=cache).cache is cache
