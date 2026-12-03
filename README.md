@@ -1,6 +1,11 @@
 # tvdb-custom-agent
 
-A self-hosted **Plex custom metadata provider** backed by **TheTVDB v4 API**.
+An unofficial, self-hosted **Plex custom metadata provider** that gets TV
+metadata from the **TheTVDB v4 API**, using your own TheTVDB API key.
+
+> This is an independent community project. It is not affiliated with,
+> endorsed by, or supported by TheTVDB, Plex, IMDb, TMDB, Rotten Tomatoes or
+> MDBList. Please don't contact them for help with it.
 
 Plex is dropping its built-in TVDB support. Plex Media Server 1.43.0 and later can
 use custom metadata providers instead (see the
@@ -142,7 +147,7 @@ docker exec tvdb-agent tvdb-agent register-plex --plex-url http://192.168.1.10:3
 ```
 
 This adds one Plex **agent** per episode ordering. By default those are
-"TheTVDB (self-hosted) - TVDB default order", "… - DVD order", "… - Absolute order",
+"TVDB Custom Agent - TVDB default order", "… - DVD order", "… - Absolute order",
 plus every profile in your `config.yaml`. Use `--all` for every TVDB ordering, or
 repeat `--profile NAME` to choose. Running it again is safe: it updates the URL
 and name of agents that already exist.
@@ -207,9 +212,9 @@ choose the ordering:
 
 | Agent in Plex | Provider URL |
 |---|---|
-| TheTVDB (self-hosted) - TVDB default order | `http://agent:8000/` |
-| TheTVDB (self-hosted) - DVD order | `http://agent:8000/profiles/dvd` |
-| TheTVDB (self-hosted) - Absolute order | `http://agent:8000/profiles/absolute` |
+| TVDB Custom Agent - TVDB default order | `http://agent:8000/` |
+| TVDB Custom Agent - DVD order | `http://agent:8000/profiles/dvd` |
+| TVDB Custom Agent - Absolute order | `http://agent:8000/profiles/absolute` |
 
 After switching a library to another agent, run **Refresh All Metadata**. Plex
 matches the shows again with the new agent and renumbers the episodes. Each
@@ -282,7 +287,7 @@ for every option.
 | `TVDB_PIN` | | Subscriber PIN for user-supported keys |
 | `ADMIN_TOKEN` | | Protects `/admin` and `/admin/api/*`. If unset, the admin page is open |
 | `PROVIDER_IDENTIFIER` | `tv.plex.agents.custom.tvdbcustomagent` | Provider identifier and GUID scheme. Choose it once: changing it changes every GUID |
-| `PROVIDER_TITLE` | `TheTVDB (self-hosted)` | Name shown in Plex |
+| `PROVIDER_TITLE` | `TVDB Custom Agent` | Name shown in Plex. Each ordering adds a suffix, such as " - DVD order" |
 | `DEFAULT_LANGUAGE` | `en` | Language used when Plex doesn't send one |
 | `DEFAULT_EPISODE_ORDER` | `default` | Ordering for the root provider |
 | `HONOR_PLEX_EPISODE_ORDER` | `true` | Honor the ordering chosen in Plex |
@@ -402,5 +407,7 @@ which are for personal and non-commercial use only.
 
 Rotten Tomatoes scores come from [MDBList](https://mdblist.com).
 
-This project is not affiliated with Plex, TheTVDB, IMDb, TMDB, Rotten Tomatoes or MDBList. Follow TheTVDB's API terms
-for your key. Metadata and artwork belong to TheTVDB and its contributors.
+This project is not affiliated with, endorsed by, or supported by Plex,
+TheTVDB, IMDb, TMDB, Rotten Tomatoes or MDBList. Their names are used only to
+describe where the data comes from. Follow TheTVDB's API terms for your key.
+Metadata and artwork belong to TheTVDB and its contributors.

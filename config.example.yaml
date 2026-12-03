@@ -12,7 +12,7 @@ provider:
   # Profiles get "<identifier>.<profile name>". Changing this later changes the
   # GUIDs of everything already matched, so pick it once.
   identifier: "tv.plex.agents.custom.tvdbcustomagent"
-  title: "TheTVDB (self-hosted)"
+  title: "TVDB Custom Agent"
   # One extra provider per TVDB ordering at /profiles/<name>:
   # aired, dvd, absolute, alternate, regional, altdvd, alttwo
   builtin_profiles: true

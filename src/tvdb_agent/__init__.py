@@ -1,3 +1,6 @@
-"""Self-hosted Plex custom metadata provider backed by TheTVDB."""
+"""Unofficial self-hosted Plex custom metadata provider that uses data from TheTVDB.
 
-__version__ = "0.5.0"
+Not affiliated with, endorsed by, or supported by TheTVDB or Plex.
+"""
+
+__version__ = "0.5.1"
