@@ -113,8 +113,10 @@ def create_app(
             log.info("Provider %-45s at %s/", p.identifier, p.base_path)
         if imdb is not None:
             imdb.start()  # loads/downloads the IMDb ratings dataset in the background
-        log.info("Ratings: IMDb dataset %s, TMDB %s, Rotten Tomatoes %s", "on" if imdb else "off",
-                 "on" if tmdb else "off (no TMDB_API_KEY)", "on" if mdblist else "off (no MDBLIST_API_KEY)")
+        log.info("Ratings: IMDb dataset %s, TMDB %s, Rotten Tomatoes %s",
+                 "on" if imdb is not None else "off",
+                 "on" if tmdb is not None else "off (no TMDB_API_KEY)",
+                 "on" if mdblist is not None else "off (no MDBLIST_API_KEY)")
         yield
         if imdb is not None:
             await imdb.aclose()
@@ -296,7 +298,7 @@ def create_app(
             "status": "ok",
             "version": __version__,
             "tvdbConfigured": bool(settings.tvdb_api_key),
-            "imdbRatings": imdb.status() if imdb else None,
+            "imdbRatings": imdb.status() if imdb is not None else None,
             "tmdbConfigured": tmdb is not None,
             "mdblistConfigured": mdblist is not None,
         }

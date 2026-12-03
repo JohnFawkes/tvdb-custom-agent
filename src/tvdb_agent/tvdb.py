@@ -50,7 +50,8 @@ class TVDBClient:
         self.api_key = api_key
         self.pin = pin or None
         self.base_url = base_url.rstrip("/")
-        self.cache = cache or TTLCache()
+        # "is not None": an empty TTLCache is falsy (it has __len__).
+        self.cache = cache if cache is not None else TTLCache()
         self.ttl = ttl
         self.static_ttl = static_ttl
         self._sem = asyncio.Semaphore(max_concurrency)
