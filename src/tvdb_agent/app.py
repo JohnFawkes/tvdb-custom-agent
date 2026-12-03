@@ -21,6 +21,7 @@ from .customize import Customization
 from .overrides import GLOBAL, OverrideStore, OverrideStoreError
 from .imdb import IMDbRatings
 from .plex import PlexClient, PlexError, agent_title, default_profile_names, register, resolve_profiles
+from .mdblist import MDBListClient
 from .tmdb import TMDBClient
 from .service import Agent, BadRequest, Ctx, NotFound
 from .tvdb import TVDBAuthError, TVDBClient, TVDBError, TVDBNotFound
@@ -75,6 +76,7 @@ def create_app(
     plex_transport: Any = None,
     imdb_transport: Any = None,
     tmdb_transport: Any = None,
+    mdblist_transport: Any = None,
 ) -> FastAPI:
     settings = settings or load_settings()
     owns_client = tvdb is None
@@ -95,7 +97,11 @@ def create_app(
         if settings.imdb_ratings else None
     )
     tmdb = TMDBClient(settings.tmdb_api_key, transport=tmdb_transport) if settings.tmdb_api_key else None
-    agent = Agent(settings, tvdb, overrides, imdb=imdb, tmdb=tmdb)
+    mdblist = (
+        MDBListClient(settings.mdblist_api_key, settings.data_dir, transport=mdblist_transport)
+        if settings.mdblist_api_key else None
+    )
+    agent = Agent(settings, tvdb, overrides, imdb=imdb, tmdb=tmdb, mdblist=mdblist)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -107,12 +113,15 @@ def create_app(
             log.info("Provider %-45s at %s/", p.identifier, p.base_path)
         if imdb is not None:
             imdb.start()  # loads/downloads the IMDb ratings dataset in the background
-        log.info("Ratings: IMDb dataset %s, TMDB %s", "on" if imdb else "off", "on" if tmdb else "off (no TMDB_API_KEY)")
+        log.info("Ratings: IMDb dataset %s, TMDB %s, Rotten Tomatoes %s", "on" if imdb else "off",
+                 "on" if tmdb else "off (no TMDB_API_KEY)", "on" if mdblist else "off (no MDBLIST_API_KEY)")
         yield
         if imdb is not None:
             await imdb.aclose()
         if tmdb is not None:
             await tmdb.aclose()
+        if mdblist is not None:
+            await mdblist.aclose()
         if owns_client:
             await tvdb.aclose()
 
@@ -289,6 +298,7 @@ def create_app(
             "tvdbConfigured": bool(settings.tvdb_api_key),
             "imdbRatings": imdb.status() if imdb else None,
             "tmdbConfigured": tmdb is not None,
+            "mdblistConfigured": mdblist is not None,
         }
 
     @app.get("/profiles", include_in_schema=False)

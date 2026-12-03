@@ -12,6 +12,7 @@ from . import keys, mapper, matching, orders
 from .config import Profile, Settings
 from .i18n import CountryTable, to_tvdb_language
 from .imdb import IMDbRatings
+from .mdblist import MDBListClient, RTScores
 from .tmdb import TMDBClient, tmdb_rating
 from .overrides import OverrideStore
 from .tvdb import TVDBClient, TVDBError, TVDBNotFound
@@ -67,12 +68,14 @@ class Agent:
         overrides: OverrideStore,
         imdb: IMDbRatings | None = None,
         tmdb: TMDBClient | None = None,
+        mdblist: MDBListClient | None = None,
     ) -> None:
         self.settings = settings
         self.tvdb = tvdb
         self.overrides = overrides
         self.imdb = imdb
         self.tmdb = tmdb
+        self.mdblist = mdblist
         self.countries = CountryTable()
         self._art_types: dict[int, tuple[str, str | None]] | None = None
         self._countries_loaded = False
@@ -598,7 +601,10 @@ class Agent:
                     _add_guid(md, "tmdb", tv.get("id"))
                     _add_guid(md, "imdb", (tv.get("external_ids") or {}).get("imdb_id"))
                     tmdb_value = tmdb_rating(tv)
-            self._set_ratings(md, tmdb_value)
+            rt = None
+            if self.mdblist is not None:
+                rt = await self.mdblist.show_scores(series_id, _guid_map(md).get("imdb"))
+            self._set_ratings(md, tmdb_value, rt)
         except Exception as exc:  # ratings are optional; never fail the request
             log.warning("Could not add ratings for series %s: %s", series_id, exc)
         return md
@@ -629,11 +635,13 @@ class Agent:
             await asyncio.gather(*(one(md) for md in mds))
         return mds
 
-    def _set_ratings(self, md: dict, tmdb_value: float | None) -> None:
+    def _set_ratings(self, md: dict, tmdb_value: float | None, rt: RTScores | None = None) -> None:
         ratings = []
         imdb_value = self.imdb.rating(_guid_map(md).get("imdb")) if self.imdb is not None else None
         if imdb_value is not None:
             ratings.append({"image": "imdb://image.rating", "type": "audience", "value": imdb_value})
+        if rt is not None:
+            ratings.extend(rt.plex_ratings())  # tomato / splat, popcorn upright / spilled
         if tmdb_value is not None:
             ratings.append({"image": "themoviedb://image.rating", "type": "audience", "value": tmdb_value})
         if ratings:

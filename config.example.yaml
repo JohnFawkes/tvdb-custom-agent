@@ -75,6 +75,12 @@ imdb:
 tmdb:
   # api_key: "eyJ..."
 
+# Optional: Rotten Tomatoes critic (tomato/splat) and audience (popcorn) scores
+# for shows, via MDBList (or set MDBLIST_API_KEY). Free key: mdblist.com >
+# Preferences > API (1,000 requests a day; results are cached for a week).
+mdblist:
+  # api_key: "your-mdblist-key"
+
 # Used by "Register in Plex" (admin page) and `tvdb-agent register-plex`, which
 # add one Plex agent per episode ordering. The token can also be typed on the
 # admin page instead of being stored here.
