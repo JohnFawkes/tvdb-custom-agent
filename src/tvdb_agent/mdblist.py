@@ -7,6 +7,11 @@ mdblist.com > Preferences > API; 1,000 requests a day).
 
 Results are kept for a week in ``DATA_DIR/mdblist.json`` so restarts don't
 spend the daily request allowance again.
+
+MDBList has no "Certified Fresh" field, but certified titles carry a
+Certified Fresh keyword (``append_to_response=keyword``, same request). Those
+get Plex's Certified Fresh badge (``rottentomatoes://image.rating.certified``)
+instead of the plain tomato.
 """
 
 from __future__ import annotations
@@ -26,18 +31,26 @@ log = logging.getLogger(__name__)
 
 BASE_URL = "https://api.mdblist.com"
 FRESH = 60  # Rotten Tomatoes: >= 60% is fresh (critics) / upright popcorn (audience)
+CERTIFIED_KEYWORD = "certified fresh"
+# Names MDBList has used for the Popcornmeter (its media ratings, list filters and sorts).
+AUDIENCE_SOURCES = ("popcorn", "tomatoesaudience", "audience", "rtaudience", "popcornmeter")
+CACHE_VERSION = 2  # 2: entries include the Certified Fresh flag
 
 
 @dataclass(frozen=True)
 class RTScores:
     critic: int | None = None  # Tomatometer, 0-100
     audience: int | None = None  # Popcornmeter, 0-100
+    certified: bool = False  # Certified Fresh
 
     def plex_ratings(self) -> list[dict]:
         """Plex Rating entries with the matching tomato / popcorn icons."""
         out = []
         if self.critic is not None:
-            icon = "ripe" if self.critic >= FRESH else "rotten"
+            if self.critic >= FRESH:
+                icon = "certified" if self.certified else "ripe"
+            else:
+                icon = "rotten"
             out.append({"image": f"rottentomatoes://image.rating.{icon}", "type": "critic",
                         "value": round(self.critic / 10, 1)})
         if self.audience is not None:
@@ -62,16 +75,33 @@ def _score(entry: dict) -> int | None:
     return None
 
 
-def parse_scores(record: dict | None) -> RTScores:
+def _norm(text: object) -> str:
+    return "".join(ch for ch in str(text or "").lower() if ch.isalnum())
+
+
+def is_certified(record: dict | None, keyword: str | None = CERTIFIED_KEYWORD) -> bool:
+    """True when the record's keywords include ``keyword``, ignoring case,
+    spaces and punctuation ("certified-fresh", "Certified Fresh", ...)."""
+    wanted = _norm(keyword)
+    if not wanted:
+        return False
+    for kw in (record or {}).get("keywords") or []:
+        name = kw.get("name") if isinstance(kw, dict) else kw
+        if wanted in _norm(name):
+            return True
+    return False
+
+
+def parse_scores(record: dict | None, certified_keyword: str | None = CERTIFIED_KEYWORD) -> RTScores:
     """Pick the Rotten Tomatoes scores out of an MDBList title record."""
     critic = audience = None
     for entry in (record or {}).get("ratings") or []:
         source = str(entry.get("source") or "").lower()
         if source == "tomatoes" and critic is None:
             critic = _score(entry)
-        elif source in ("popcorn", "tomatoesaudience") and audience is None:
+        elif source in AUDIENCE_SOURCES and audience is None:
             audience = _score(entry)
-    return RTScores(critic, audience)
+    return RTScores(critic, audience, is_certified(record, certified_keyword))
 
 
 class _Unavailable(Exception):
@@ -89,8 +119,10 @@ class MDBListClient:
         transport: httpx.AsyncBaseTransport | None = None,
         timeout: float = 20.0,
         max_concurrency: int = 4,
+        certified_keyword: str | None = CERTIFIED_KEYWORD,
     ) -> None:
         self.api_key = api_key.strip()
+        self.certified_keyword = certified_keyword
         self.ttl = ttl
         self._http = httpx.AsyncClient(base_url=base_url.rstrip("/"), timeout=timeout, transport=transport,
                                        headers={"Accept": "application/json", "User-Agent": "tvdb-custom-agent"})
@@ -137,7 +169,7 @@ class MDBListClient:
             raise _Unavailable("paused")
         async with self._sem:
             try:
-                resp = await self._http.get(path, params={"apikey": self.api_key})
+                resp = await self._http.get(path, params={"apikey": self.api_key, "append_to_response": "keyword"})
             except httpx.HTTPError as exc:
                 raise _Unavailable(f"MDBList {path} failed: {exc}") from exc
         if resp.status_code == 404:
@@ -165,8 +197,8 @@ class MDBListClient:
         if not tvdb_id and not imdb_id:
             return RTScores()
         hit = self._cache.get(key)
-        if hit and time.time() - hit.get("t", 0) < self.ttl:
-            return RTScores(hit.get("c"), hit.get("a"))
+        if hit and hit.get("v") == CACHE_VERSION and time.time() - hit.get("t", 0) < self.ttl:
+            return RTScores(hit.get("c"), hit.get("a"), bool(hit.get("cf")))
         pending = self._inflight.get(key)
         if pending is not None:
             return await asyncio.shield(pending)
@@ -185,7 +217,8 @@ class MDBListClient:
         finally:
             self._inflight.pop(key, None)
         if store:
-            self._cache[key] = {"t": time.time(), "c": scores.critic, "a": scores.audience}
+            self._cache[key] = {"v": CACHE_VERSION, "t": time.time(), "c": scores.critic,
+                                "a": scores.audience, "cf": scores.certified}
             self._dirty += 1
             if self._dirty >= 25:
                 self.save()
@@ -198,4 +231,4 @@ class MDBListClient:
             record = await self._request(f"/tvdb/show/{int(tvdb_id)}")
         if not record.get("ratings") and imdb_id:
             record = await self._request(f"/imdb/show/{imdb_id}")
-        return parse_scores(record)
+        return parse_scores(record, self.certified_keyword)

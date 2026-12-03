@@ -98,7 +98,8 @@ def create_app(
     )
     tmdb = TMDBClient(settings.tmdb_api_key, transport=tmdb_transport) if settings.tmdb_api_key else None
     mdblist = (
-        MDBListClient(settings.mdblist_api_key, settings.data_dir, transport=mdblist_transport)
+        MDBListClient(settings.mdblist_api_key, settings.data_dir, transport=mdblist_transport,
+                      certified_keyword=settings.mdblist_certified_keyword)
         if settings.mdblist_api_key else None
     )
     agent = Agent(settings, tvdb, overrides, imdb=imdb, tmdb=tmdb, mdblist=mdblist)

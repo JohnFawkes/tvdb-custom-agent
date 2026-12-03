@@ -80,6 +80,9 @@ tmdb:
 # Preferences > API (1,000 requests a day; results are cached for a week).
 mdblist:
   # api_key: "your-mdblist-key"
+  # Titles with this MDBList keyword get Plex's Certified Fresh badge instead of
+  # the plain tomato (case, spaces and punctuation are ignored; "off" disables).
+  # certified_keyword: "certified fresh"
 
 # Used by "Register in Plex" (admin page) and `tvdb-agent register-plex`, which
 # add one Plex agent per episode ordering. The token can also be typed on the

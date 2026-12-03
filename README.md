@@ -28,8 +28,8 @@ alternate DVD and alternate 2. You can choose the ordering **per library and per
   (no key needed). With an optional TMDB key you also get TMDB ratings, and any
   TMDB/IMDb ids TheTVDB lacks are filled in. With an optional MDBList key, shows
   get Rotten Tomatoes critic and audience scores with Plex's own icons: a fresh
-  tomato or green splat for critics, an upright or spilled popcorn bucket for
-  audiences.
+  tomato, the Certified Fresh badge, or a green splat for critics, and an
+  upright or spilled popcorn bucket for audiences.
 - Translations: follows `X-Plex-Language` (for example `de-DE`), with fallback
   languages for anything TVDB hasn't translated.
 - Episode orderings:
@@ -290,6 +290,7 @@ for every option.
 | `THEME_MUSIC` | `true` | Add Plex's theme song URL for each show |
 | `IMDB_RATINGS` | `true` | IMDb ratings from IMDb's public dataset (`title.ratings.tsv.gz`, about 9 MB, refreshed daily, cached in `DATA_DIR/imdb`, about 14 MB of memory). Set to `false` to skip the download |
 | `MDBLIST_API_KEY` | | Optional. [MDBList](https://mdblist.com) API key (free account, *Preferences > API*, 1,000 requests a day). Adds Rotten Tomatoes Tomatometer and Popcornmeter scores to shows. Results are kept for a week in `DATA_DIR/mdblist.json` |
+| `MDBLIST_CERTIFIED_KEYWORD` | `certified fresh` | MDBList keyword that marks a Certified Fresh title. Such titles get Plex's Certified Fresh badge instead of the tomato. The match ignores case, spaces and punctuation, so `certified-fresh` also matches. `off` always uses the tomato |
 | `TMDB_API_KEY` | | Optional. TMDB "API Read Access Token" (or v3 API key): adds TMDB ratings and fills in TMDB/IMDb ids TheTVDB lacks |
 | `EPISODE_DETAILS` | `true` | Fetch each episode's full TVDB record (cast, crew, IMDb/TMDB ids) when Plex loads a season. That is one TVDB call per episode, cached. Set to `false` to make fewer TVDB requests |
 | `CACHE_TTL` | `43200` | Seconds to cache TVDB responses |
