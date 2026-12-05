@@ -231,7 +231,7 @@ def external_guids(remote_ids: Iterable[dict] | None) -> list[dict]:
             continue
         if "imdb" in source and value.startswith("tt"):
             gid = f"imdb://{value}"
-        elif "themoviedb" in source or source == "tmdb":
+        elif ("themoviedb" in source or source == "tmdb") and value.isdigit():
             gid = f"tmdb://{value}"
         else:
             continue

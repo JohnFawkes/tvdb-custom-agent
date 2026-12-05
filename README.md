@@ -52,8 +52,10 @@ alternate DVD and alternate 2. You can choose the ordering **per library and per
   each one has, and setting per-show overrides.
 - Optional [multi-user mode](#hosting-it-for-others-multi-user-mode): host one
   agent for many Plex servers. People sign in with Plex, get a private agent URL,
-  pick the features they want and bring their own MDBList key; everyone shares
-  your TheTVDB key and cache.
+  pick the features they want, set their own per-show episode orderings and
+  bring their own MDBList key; everyone shares your TheTVDB key and cache.
+- Works with [Kometa and TitleCardMaker](#kometa-and-titlecardmaker): items carry
+  TVDB/IMDb/TMDB GUIDs, and Fix Match accepts `tvdb-<id>` like Plex's own agents.
 - In-memory caching with request coalescing, TVDB token renewal, and retries.
 
 ## Requirements
@@ -265,19 +267,23 @@ Set `fallback_to_default_order: false` to turn this off.
 
      Use a profile name instead of `global` to scope the override to one agent.
      Runtime overrides are saved in `DATA_DIR/overrides.json`.
+3. **On the account page** (multi-user mode only). Each user can set an
+   ordering per show for their own agent URL. It wins over both of the above,
+   for that user only.
 
 After you change an ordering, run **Refresh Metadata** on the show in Plex. The
 new numbering applies on the next refresh.
 
 ### Which ordering wins
 
-1. Per-show override for this agent's profile (runtime, then `config.yaml`)
-2. Global per-show override (runtime, then `config.yaml`)
-3. The show's **Episode ordering** in Plex, sent as `episodeOrder`. It's ignored
+1. In multi-user mode, the user's own per-show override from the account page
+2. Per-show override for this agent's profile (runtime, then `config.yaml`)
+3. Global per-show override (runtime, then `config.yaml`)
+4. The show's **Episode ordering** in Plex, sent as `episodeOrder`. It's ignored
    if the profile sets `honor_plex_episode_order: false`. "Library default" sends
    nothing.
-4. The `episode_order` of the agent the library uses
-5. The show's TVDB default ordering
+5. The `episode_order` of the agent the library uses
+6. The show's TVDB default ordering
 
 The admin page shows, for each provider URL, which ordering a show will use and why.
 
@@ -299,6 +305,11 @@ TheTVDB key and don't run anything themselves:
 4. Rotten Tomatoes scores use **their own MDBList key**, entered on the account
    page. Scores already fetched with anyone's key are shared, so most shows cost
    them no MDBList request. `MDBLIST_API_KEY` is not used in this mode.
+5. Under **Episode order per show**, they search for a show, see each ordering
+   TheTVDB has with its season and episode counts, and pick one. It applies to
+   their agent URLs only and wins over your overrides and over Plex's
+   **Episode ordering** setting. They run **Refresh Metadata** on the show
+   afterwards.
 
 Plex sends a provider nothing that identifies the server or account, so the
 secret in the URL is what tells users apart. Anyone with someone's URL gets
@@ -329,15 +340,18 @@ multi_user:
 
 What it stores, in `DATA_DIR/users.db`: each user's Plex account id and
 username, a hash of their URL secret, their feature choices, their MDBList key
-(encrypted), and a request count with the time of the last request. Plex tokens
+(encrypted), their per-show orderings (TVDB id, ordering and show title), and a
+request count with the time of the last request. Plex tokens
 are not stored: the token from sign-in is kept, encrypted, in the user's sign-in
 cookie only, for listing their servers and **Add to Plex**. **Add to Plex** only
 contacts public addresses, never private or local ones. The request log shows
 `[user 7]` instead of URL secrets. Matching still logs the show titles Plex asks
-for. Users can delete their account, which deletes their row.
+for. Users can delete their account, which deletes their row and their
+orderings.
 
 The admin page (`/admin`) lists users and can disable or delete them. Per-show
-overrides and profiles from `config.yaml` apply to every user.
+overrides and profiles from `config.yaml` apply to every user, except where a
+user has set their own ordering for a show.
 
 Before you open it to the public, read the terms of the data you serve:
 
@@ -394,6 +408,26 @@ season, later `/children` calls return the same numbering whichever URL they
 come through. Shows also carry `tvdb://`, `imdb://` and `tmdb://` GUIDs, so you
 can combine this provider with others in a Plex agent group.
 
+## Kometa and TitleCardMaker
+
+Both read the external ids Plex stores for each item (`tvdb://`, `imdb://`,
+`tmdb://`), which the agent provides for shows and episodes. Neither checks
+which agent a library uses.
+
+- **TitleCardMaker** finds a show by id with plexapi's `library.getGuid()`.
+  That asks the library's agent to match the title `tvdb-<id>`, which this agent
+  answers with exactly that show. If that lookup fails, TitleCardMaker falls
+  back to the show's title and year. It pairs its episodes with Plex's by TVDB
+  episode id first, then by season and episode number plus title, so cards land
+  on the right episodes even in a DVD or absolute library, as long as
+  TitleCardMaker's episode data has TVDB ids (Sonarr and TheTVDB provide them).
+  For a show in a non-default ordering, setting its **Episode Data Source** to
+  Plex makes TitleCardMaker number episodes the way Plex shows them.
+- **Kometa** needs the change in
+  [Kometa-Team/Kometa#3991](https://github.com/Kometa-Team/Kometa/pull/3991), or a
+  release that includes it. Without it, Kometa only recognizes the GUIDs of
+  Plex's own and legacy agents, so it can't find the ids of this agent's items.
+
 ## Endpoints
 
 | Method | Path | Purpose |
@@ -432,8 +466,8 @@ first 20 items, as the Plex spec requires. `includeFields`, `excludeFields`,
   of the title, and TMDB if `TMDB_API_KEY` is set; the log says what it tried.
   Results found only by a shorter search are listed in Fix Match but matched
   automatically only when the title is a near-exact match. You can also type
-  `{tvdb-<id>}`, `{tmdb-<id>}` or `{imdb-tt…}` into Fix Match's search box, or
-  add it to the folder name.
+  `tvdb-<id>`, `tmdb-<id>` or `imdb-tt…` (with or without braces) into Fix
+  Match's search box, or add `{tvdb-<id>}` to the folder name.
 - **Episodes don't line up.** Your files probably follow a different ordering.
   Use the admin page to see which orderings the show has and how many episodes
   each contains, then set an override or move the show to a library with

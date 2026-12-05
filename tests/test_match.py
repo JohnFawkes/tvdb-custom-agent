@@ -60,6 +60,23 @@ def test_match_by_imdb_guid(client):
     assert one(client.post(MATCH, json={"type": 2, "title": "x", "guid": "imdb://tt7000001"}))["ratingKey"] == "series-1000"
 
 
+def test_match_title_that_is_only_an_id(client, fake):
+    # What Plex's Fix Match box and plexapi's library.getGuid() send.
+    assert one(client.post(MATCH, json={"type": 2, "title": "tvdb-1000"}))["ratingKey"] == "series-1000"
+    assert one(client.post(MATCH, json={"type": 2, "title": "tvdb://1000"}))["ratingKey"] == "series-1000"
+    assert one(client.post(MATCH, json={"type": 2, "title": "imdb-tt7000001"}))["ratingKey"] == "series-1000"
+    found = items(client.post(MATCH, json={"type": 2, "title": "tvdb-1000", "year": 1987, "manual": 1}))
+    assert [m["ratingKey"] for m in found] == ["series-1000"]
+    assert found[0]["score"] == 100
+    assert fake.count("/search") == fake.count("/search/remoteid")  # no title search
+
+
+def test_match_unknown_id_title_returns_nothing(client, fake):
+    assert items(client.post(MATCH, json={"type": 2, "title": "tvdb-424242", "manual": 1})) == []
+    assert items(client.post(MATCH, json={"type": 2, "title": "tvdb-424242"})) == []
+    assert fake.count("/search") == 0
+
+
 def test_match_by_own_guid_from_another_profile(client):
     guid = f"{ROOT_ID}.dvd://show/series-1000"
     md = one(client.post(MATCH, json={"type": 2, "title": "x", "guid": guid}))

@@ -104,5 +104,19 @@ def parse_tags(text: str | None) -> list[IdHint]:
     return hints
 
 
+_ID_TITLE = re.compile(r"^\s*(tvdb|tvdbid|imdb|imdbid|tmdb|tmdbid|themoviedb)\s*(?:[-=:]|://)\s*([A-Za-z0-9]+)\s*$", re.I)
+
+
+def parse_id_title(text: str | None) -> IdHint | None:
+    """A title that is nothing but an id: ``tvdb-121361``, ``imdb-tt0944947``,
+    ``tmdb-1399`` or ``tvdb://121361``. Plex's own agents accept these in Fix
+    Match, and plexapi's ``getGuid`` (Kometa, TitleCardMaker) relies on it."""
+    m = _ID_TITLE.match(text or "")
+    if not m:
+        return None
+    src = m.group(1).lower().removesuffix("id")
+    return IdHint("tmdb" if src == "themoviedb" else src, m.group(2))
+
+
 def strip_tags(text: str) -> str:
     return _TAG.sub("", text).strip()
