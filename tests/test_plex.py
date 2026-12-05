@@ -98,8 +98,8 @@ def test_default_profiles_and_titles():
     s = settings()
     names = [p.name or "" for p in resolve_profiles(s, None)]
     assert names == ["", "dvd", "absolute", "anime"]
-    assert agent_title(s, s.root) == "TheTVDB (self-hosted) - TVDB default order"
-    assert agent_title(s, s.profile("dvd")) == "TheTVDB (self-hosted) - DVD order"
+    assert agent_title(s, s.root) == "TVDB Custom Agent - TVDB default order"
+    assert agent_title(s, s.profile("dvd")) == "TVDB Custom Agent - DVD order"
     assert agent_title(s, s.profile("anime")) == "TheTVDB Anime"
     assert [p.name for p in resolve_profiles(s, ["root", "regional"])] == [None, "regional"]
     with pytest.raises(ValueError):
@@ -117,7 +117,7 @@ def test_register_creates_then_is_idempotent():
     ]
     assert first[1].uri == "http://agent:8000/profiles/dvd"
     titles = {g["primaryIdentifier"]: g["title"] for g in fake.groups}
-    assert titles[ROOT_ID + ".dvd"] == "TheTVDB (self-hosted) - DVD order"
+    assert titles[ROOT_ID + ".dvd"] == "TVDB Custom Agent - DVD order"
     assert titles["tv.plex.agents.series"] == "Plex Series"  # untouched
 
     second = run_register(fake, s)
@@ -174,8 +174,8 @@ def test_admin_register_endpoint(fake, tmp_path):
         body = resp.json()
         assert body["ok"] is True
         assert [(r["agent"], r["provider"]) for r in body["results"]] == [
-            ("TheTVDB (self-hosted) - TVDB default order", "created"),
-            ("TheTVDB (self-hosted) - DVD order", "created"),
+            ("TVDB Custom Agent - TVDB default order", "created"),
+            ("TVDB Custom Agent - DVD order", "created"),
         ]
         assert c.post("/admin/api/plex/register", headers=hdr, json={"profiles": ["dvd"]}).status_code == 400  # no agent URL
         bad = c.post("/admin/api/plex/register", headers=hdr, json={"agentUrl": "http://agent:8000", "token": "nope"})
@@ -198,7 +198,7 @@ def test_cli_register_plex(monkeypatch, capsys):
                      "--agent-url", "http://agent:8000", "--profile", "root", "--profile", "absolute"])
     out = capsys.readouterr().out
     assert code == 0
-    assert "TheTVDB (self-hosted) - Absolute order" in out and "Refresh All Metadata" in out
+    assert "TVDB Custom Agent - Absolute order" in out and "Refresh All Metadata" in out
     assert [g["title"] for g in plex.groups][-2:] == [
-        "TheTVDB (self-hosted) - TVDB default order", "TheTVDB (self-hosted) - Absolute order"]
+        "TVDB Custom Agent - TVDB default order", "TVDB Custom Agent - Absolute order"]
     assert cli.main(["register-plex", "--token", TOKEN, "--agent-url", "http://agent:8000"]) == 2  # no Plex URL

@@ -5,7 +5,7 @@ for custom metadata agents: the library prefs list is fixed by Plex and it
 rejects `showOrdering` on such libraries. Plex does, however, list every
 metadata agent (provider group) in the library's Agent setting. So the
 ordering a library uses by default is chosen by registering one agent per
-ordering ("TheTVDB (self-hosted) - DVD order", ...) and picking it there.
+ordering ("TVDB Custom Agent - DVD order", ...) and picking it there.
 Per-show orderings still come from Plex's own per-show "Episode ordering"
 dropdown, which Plex fills from the SeasonType list this provider returns.
 

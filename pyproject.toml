@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tvdb-custom-agent"
-version = "0.5.0"
-description = "Self-hosted Plex custom metadata provider backed by TheTVDB v4 API, with per-show and per-library episode ordering."
+version = "0.5.2"
+description = "Unofficial self-hosted Plex custom metadata provider that uses data from the TheTVDB v4 API, with per-show and per-library episode ordering."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [

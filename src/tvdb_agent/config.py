@@ -106,7 +106,7 @@ class Settings:
     tvdb_base_url: str = "https://api4.thetvdb.com/v4"
 
     identifier: str = DEFAULT_IDENTIFIER
-    title: str = "TheTVDB (self-hosted)"
+    title: str = "TVDB Custom Agent"
     language: str = "eng"
     fallback_languages: list[str] = field(default_factory=lambda: ["eng"])
     episode_order: str = orders.DEFAULT

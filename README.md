@@ -1,6 +1,11 @@
 # tvdb-custom-agent
 
-A self-hosted **Plex custom metadata provider** backed by **TheTVDB v4 API**.
+An unofficial, self-hosted **Plex custom metadata provider** that gets TV
+metadata from the **TheTVDB v4 API**, using your own TheTVDB API key.
+
+> This is an independent community project. It is not affiliated with,
+> endorsed by, or supported by TheTVDB, Plex, IMDb, TMDB, Rotten Tomatoes or
+> MDBList. Please don't contact them for help with it.
 
 Plex is dropping its built-in TVDB support. Plex Media Server 1.43.0 and later can
 use custom metadata providers instead (see the
@@ -40,6 +45,9 @@ alternate DVD and alternate 2. You can choose the ordering **per library and per
     orderings TheTVDB has for it. You can also set overrides in the agent.
 - Matching: by title and year, `{tvdb-12345}` / `{imdb-tt…}` / `{tmdb-…}` tags in
   folder names, TVDB/IMDb/TMDB GUIDs, season and episode numbers, or air date.
+  When TheTVDB's search finds nothing for a title, the agent tries shorter
+  searches and, with `TMDB_API_KEY` set, TMDB's title search (TMDB records the
+  TheTVDB id of most shows).
 - A small admin web page (`/admin`) for searching shows, seeing which orderings
   each one has, and setting per-show overrides.
 - In-memory caching with request coalescing, TVDB token renewal, and retries.
@@ -142,7 +150,7 @@ docker exec tvdb-agent tvdb-agent register-plex --plex-url http://192.168.1.10:3
 ```
 
 This adds one Plex **agent** per episode ordering. By default those are
-"TheTVDB (self-hosted) - TVDB default order", "… - DVD order", "… - Absolute order",
+"TVDB Custom Agent - TVDB default order", "… - DVD order", "… - Absolute order",
 plus every profile in your `config.yaml`. Use `--all` for every TVDB ordering, or
 repeat `--profile NAME` to choose. Running it again is safe: it updates the URL
 and name of agents that already exist.
@@ -207,9 +215,9 @@ choose the ordering:
 
 | Agent in Plex | Provider URL |
 |---|---|
-| TheTVDB (self-hosted) - TVDB default order | `http://agent:8000/` |
-| TheTVDB (self-hosted) - DVD order | `http://agent:8000/profiles/dvd` |
-| TheTVDB (self-hosted) - Absolute order | `http://agent:8000/profiles/absolute` |
+| TVDB Custom Agent - TVDB default order | `http://agent:8000/` |
+| TVDB Custom Agent - DVD order | `http://agent:8000/profiles/dvd` |
+| TVDB Custom Agent - Absolute order | `http://agent:8000/profiles/absolute` |
 
 After switching a library to another agent, run **Refresh All Metadata**. Plex
 matches the shows again with the new agent and renumbers the episodes. Each
@@ -282,7 +290,7 @@ for every option.
 | `TVDB_PIN` | | Subscriber PIN for user-supported keys |
 | `ADMIN_TOKEN` | | Protects `/admin` and `/admin/api/*`. If unset, the admin page is open |
 | `PROVIDER_IDENTIFIER` | `tv.plex.agents.custom.tvdbcustomagent` | Provider identifier and GUID scheme. Choose it once: changing it changes every GUID |
-| `PROVIDER_TITLE` | `TheTVDB (self-hosted)` | Name shown in Plex |
+| `PROVIDER_TITLE` | `TVDB Custom Agent` | Name shown in Plex. Each ordering adds a suffix, such as " - DVD order" |
 | `DEFAULT_LANGUAGE` | `en` | Language used when Plex doesn't send one |
 | `DEFAULT_EPISODE_ORDER` | `default` | Ordering for the root provider |
 | `HONOR_PLEX_EPISODE_ORDER` | `true` | Honor the ordering chosen in Plex |
@@ -291,7 +299,7 @@ for every option.
 | `IMDB_RATINGS` | `true` | IMDb ratings from IMDb's public dataset (`title.ratings.tsv.gz`, about 9 MB, refreshed daily, cached in `DATA_DIR/imdb`, about 14 MB of memory). Set to `false` to skip the download |
 | `MDBLIST_API_KEY` | | Optional. [MDBList](https://mdblist.com) API key (free account, *Preferences > API*, 1,000 requests a day). Adds Rotten Tomatoes Tomatometer and Popcornmeter scores to shows. Results are kept for a week in `DATA_DIR/mdblist.json` |
 | `MDBLIST_CERTIFIED_KEYWORD` | `certified fresh` | MDBList keyword that marks a Certified Fresh title. Such titles get Plex's Certified Fresh badge instead of the tomato. The match ignores case, spaces and punctuation, so `certified-fresh` also matches. `off` always uses the tomato |
-| `TMDB_API_KEY` | | Optional. TMDB "API Read Access Token" (or v3 API key): adds TMDB ratings and fills in TMDB/IMDb ids TheTVDB lacks |
+| `TMDB_API_KEY` | | Optional. TMDB "API Read Access Token" (or v3 API key): adds TMDB ratings, fills in TMDB/IMDb ids TheTVDB lacks, and finds shows by their TMDB title when TheTVDB's search doesn't |
 | `EPISODE_DETAILS` | `true` | Fetch each episode's full TVDB record (cast, crew, IMDb/TMDB ids) when Plex loads a season. That is one TVDB call per episode, cached. Set to `false` to make fewer TVDB requests |
 | `CACHE_TTL` | `43200` | Seconds to cache TVDB responses |
 | `DATA_DIR` | `./data` (`/data` in Docker) | Where runtime overrides are stored |
@@ -344,6 +352,14 @@ first 20 items, as the Plex spec requires. `includeFields`, `excludeFields`,
 - **Wrong match.** Use **Fix Match** in Plex (it sends `manual=1` and shows
   ranked results), or add `{tvdb-<id>}` to the show's folder name, for example
   `Galaxy Patrol (2001) {tvdb-12345}`.
+- **No match, or Fix Match shows no results.** TheTVDB's search only finds
+  titles that contain every word you search for, so a long English title worded
+  differently from TheTVDB's finds nothing. The agent then searches each half
+  of the title, and TMDB if `TMDB_API_KEY` is set; the log says what it tried.
+  Results found only by a shorter search are listed in Fix Match but matched
+  automatically only when the title is a near-exact match. You can also type
+  `{tvdb-<id>}`, `{tmdb-<id>}` or `{imdb-tt…}` into Fix Match's search box, or
+  add it to the folder name.
 - **Episodes don't line up.** Your files probably follow a different ordering.
   Use the admin page to see which orderings the show has and how many episodes
   each contains, then set an override or move the show to a library with
@@ -402,5 +418,7 @@ which are for personal and non-commercial use only.
 
 Rotten Tomatoes scores come from [MDBList](https://mdblist.com).
 
-This project is not affiliated with Plex, TheTVDB, IMDb, TMDB, Rotten Tomatoes or MDBList. Follow TheTVDB's API terms
-for your key. Metadata and artwork belong to TheTVDB and its contributors.
+This project is not affiliated with, endorsed by, or supported by Plex,
+TheTVDB, IMDb, TMDB, Rotten Tomatoes or MDBList. Their names are used only to
+describe where the data comes from. Follow TheTVDB's API terms for your key.
+Metadata and artwork belong to TheTVDB and its contributors.

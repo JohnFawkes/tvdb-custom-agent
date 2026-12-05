@@ -153,3 +153,97 @@ def test_match_form_encoded_body(client):
 def test_match_language_header(client):
     md = one(client.post(MATCH + "?X-Plex-Language=de-DE", json={"type": 2, "title": "Galaxy Patrol", "year": 2001}))
     assert md["title"] == "Galaxie-Patrouille"
+
+
+# --- titles TVDB's search doesn't find as written ---------------------------
+
+LEGEND = "I Became a Legend After My 10 Year Long Last Stand"
+HANAORI = "Hanaori San Still Wants to Fight in the Next Life"
+
+
+def search_queries(fake) -> list[str]:
+    from urllib.parse import parse_qs, urlparse
+
+    return [parse_qs(urlparse(c).query)["query"][0] for c in fake.calls if c.startswith("/search?")]
+
+
+def test_full_title_match_makes_one_search(client, fake):
+    one(client.post(MATCH, json={"type": 2, "title": "Galaxy Patrol", "year": 2001}))
+    assert search_queries(fake) == ["Galaxy Patrol"]
+
+
+def test_hyphenated_honorific_search_finds_the_show(client, fake, monkeypatch):
+    import fake_tvdb
+
+    monkeypatch.setitem(fake_tvdb.SEARCH_RESULTS, HANAORI.replace(" San ", "-san ").lower(), [
+        {"id": "series-3000", "tvdb_id": "3000", "name": "Hanaori-san wa Tensei shitemo Kenka ga Shitai", "year": "2026",
+         "type": "series", "translations": {"eng": "Hanaori-san Still Wants to Fight in the Next Life"}},
+    ])
+    md = one(client.post(MATCH, json={"type": 2, "title": HANAORI, "year": 2026}))
+    assert md["ratingKey"] == "series-3000"
+    assert md["score"] >= 90
+    assert "Hanaori-San Still Wants to Fight in the Next Life" in search_queries(fake)
+
+
+def test_weak_result_from_a_shortened_search_is_listed_but_not_matched(client, fake, monkeypatch):
+    import fake_tvdb
+
+    monkeypatch.setitem(fake_tvdb.SEARCH_RESULTS, "i became a legend after my", [
+        {"id": "series-2000", "tvdb_id": "2000", "name": "I Became the Strongest With the Failure Frame", "year": "2026",
+         "type": "series"},
+    ])
+    assert items(client.post(MATCH, json={"type": 2, "title": LEGEND, "year": 2026})) == []
+    assert search_queries(fake) == [LEGEND, LEGEND, "I Became a Legend After My", "10 Year Long Last Stand"]
+    found = items(client.post(MATCH, json={"type": 2, "title": LEGEND, "year": 2026, "manual": 1}))
+    assert [m["ratingKey"] for m in found] == ["series-2000"]
+
+
+class FakeTMDBSearch:
+    """TMDB /search/tv and /tv/{id} with external ids."""
+
+    def __init__(self) -> None:
+        self.paths: list[str] = []
+
+    @property
+    def transport(self):
+        import httpx
+
+        return httpx.MockTransport(self.handle)
+
+    def handle(self, request):
+        import httpx
+
+        self.paths.append(request.url.path)
+        if request.url.path == "/3/search/tv":
+            if request.url.params.get("query") != LEGEND:
+                return httpx.Response(200, json={"results": []})
+            return httpx.Response(200, json={"results": [
+                {"id": 70001, "name": "I Became a Legend After My 10 Year-Long Last Stand",
+                 "original_name": "10-nen Roujou Shita Ore wa Densetsu ni Natteita", "first_air_date": "2026-01-10",
+                 "overview": "Ten years at the gate.", "poster_path": "/legend.jpg"},
+                {"id": 70002, "name": "Something Unrelated", "first_air_date": "1999-01-01"},
+            ]})
+        if request.url.path == "/3/tv/70001":
+            return httpx.Response(200, json={"id": 70001, "external_ids": {"tvdb_id": 1000, "imdb_id": "tt7000001"}})
+        return httpx.Response(404, json={"status_code": 34})
+
+
+def test_tmdb_title_search_finds_the_tvdb_id(make_client, fake):
+    tmdb = FakeTMDBSearch()
+    client = make_client({"tmdb": {"api_key": "eyJ-test-token"}}, {"tmdb_transport": tmdb.transport})
+    md = one(client.post(MATCH, json={"type": 2, "title": LEGEND, "year": 2026}))
+    assert md["ratingKey"] == "series-1000"
+    assert md["score"] >= 90
+    assert "/3/tv/70002" not in tmdb.paths  # weak TMDB results aren't looked up
+
+    found = items(client.post(MATCH, json={"type": 2, "title": LEGEND, "year": 2026, "manual": 1}))
+    assert found[0]["ratingKey"] == "series-1000"
+    assert found[0]["title"] == "I Became a Legend After My 10 Year-Long Last Stand"
+    assert found[0]["thumb"] == "https://image.tmdb.org/t/p/w342/legend.jpg"
+
+
+def test_admin_search_uses_the_fallbacks(make_client, fake):
+    tmdb = FakeTMDBSearch()
+    client = make_client({"tmdb": {"api_key": "eyJ-test-token"}}, {"tmdb_transport": tmdb.transport})
+    results = client.get("/admin/api/search", params={"q": LEGEND}).json()["results"]
+    assert results[0]["seriesId"] == 1000
