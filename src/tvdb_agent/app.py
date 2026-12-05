@@ -378,7 +378,7 @@ def create_app(
         require_admin(request)
         ctx = agent.make_ctx(settings.root, None, None, None)  # type: ignore[arg-type]
         found = await agent._search(q, year, ctx)
-        return {"results": [agent._search_result_md(row, sid, sc, ctx) | {"seriesId": sid} for sid, sc, row in found[:20]]}
+        return {"results": [agent._search_result_md(h.row, h.sid, h.score, ctx) | {"seriesId": h.sid} for h in found[:20]]}
 
     @app.get("/admin/api/series/{series_id}", include_in_schema=False)
     async def admin_series(request: Request, series_id: int):

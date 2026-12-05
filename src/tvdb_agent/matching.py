@@ -11,6 +11,8 @@ _YEAR_SUFFIX = re.compile(r"\s*[(\[]\s*(\d{4})\s*[)\]]\s*$")
 _NON_WORD = re.compile(r"[^\w\s]", re.UNICODE)
 _SPACES = re.compile(r"\s+")
 _LEADING_ARTICLE = re.compile(r"^(the|a|an)\s+")
+# Japanese honorifics, which titles write with a hyphen ("Hanaori-san") and folder names often without.
+_HONORIFIC = re.compile(r"\b(\w+) (san|kun|chan|sama|senpai|sensei|dono)\b", re.IGNORECASE)
 
 
 def split_year(title: str) -> tuple[str, int | None]:
@@ -51,6 +53,33 @@ def title_similarity(query: str, candidates: Iterable[str]) -> float:
             ratio = max(ratio, 0.9)
         best = max(best, ratio)
     return best
+
+
+def query_variants(title: str) -> list[str]:
+    """Other searches to try when TVDB finds nothing for ``title``.
+
+    TVDB's search only returns titles that contain every word of the query, so a long
+    title whose wording differs from TVDB's by a single word finds nothing. Try the
+    title with Japanese honorifics hyphenated ("Hanaori-san"), then each half of a long
+    title on its own. Results are still scored against the whole title.
+    """
+    title = _SPACES.sub(" ", title).strip()
+    seen = {title.lower()}
+    variants: list[str] = []
+
+    def add(query: str) -> None:
+        query = query.strip()
+        if len(normalize(query)) >= 3 and query.lower() not in seen:
+            seen.add(query.lower())
+            variants.append(query)
+
+    add(_HONORIFIC.sub(r"\1-\2", title))
+    words = title.split(" ")
+    if len(words) >= 4:
+        half = (len(words) + 1) // 2
+        add(" ".join(words[:half]))
+        add(" ".join(words[half:]))
+    return variants
 
 
 def score(query: str, year: int | None, candidates: Iterable[str], cand_year: int | None, rank: int = 0) -> int:

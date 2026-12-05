@@ -93,6 +93,12 @@ class TMDBClient:
     async def find_by_tvdb(self, tvdb_id: int) -> dict:
         return await self._get(f"/find/{int(tvdb_id)}", {"external_source": "tvdb_id"}) or {}
 
+    async def search_tv(self, query: str, year: int | None = None) -> list[dict]:
+        params: dict[str, Any] = {"query": query, "include_adult": "false"}
+        if year:
+            params["first_air_date_year"] = int(year)
+        return (await self._get("/search/tv", params) or {}).get("results") or []
+
     async def tv(self, tmdb_id: int | str) -> dict:
         return await self._get(f"/tv/{int(tmdb_id)}", {"append_to_response": "external_ids"}) or {}
 

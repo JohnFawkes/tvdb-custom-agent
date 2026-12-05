@@ -158,3 +158,18 @@ def test_example_config_loads():
     assert s.tvdb_api_key == "your-tvdb-v4-api-key"
     assert s.profile("anime").episode_order == "absolute"
     assert s.profile("anime").identifier == "tv.plex.agents.custom.tvdbcustomagent.anime"
+
+
+def test_query_variants():
+    assert matching.query_variants("Hanaori San Still Wants to Fight in the Next Life") == [
+        "Hanaori-San Still Wants to Fight in the Next Life",
+        "Hanaori San Still Wants to",
+        "Fight in the Next Life",
+    ]
+    assert matching.query_variants("I Became a Legend After My 10 Year Long Last Stand") == [
+        "I Became a Legend After My",
+        "10 Year Long Last Stand",
+    ]
+    assert matching.query_variants("Kaguya Sama Love Is War") == ["Kaguya-Sama Love Is War", "Kaguya Sama Love", "Is War"]
+    assert matching.query_variants("Galaxy Patrol") == []
+    assert matching.query_variants("Oshi no Ko") == []  # short titles aren't split

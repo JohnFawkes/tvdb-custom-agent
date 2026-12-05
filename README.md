@@ -45,6 +45,9 @@ alternate DVD and alternate 2. You can choose the ordering **per library and per
     orderings TheTVDB has for it. You can also set overrides in the agent.
 - Matching: by title and year, `{tvdb-12345}` / `{imdb-tt…}` / `{tmdb-…}` tags in
   folder names, TVDB/IMDb/TMDB GUIDs, season and episode numbers, or air date.
+  When TheTVDB's search finds nothing for a title, the agent tries shorter
+  searches and, with `TMDB_API_KEY` set, TMDB's title search (TMDB records the
+  TheTVDB id of most shows).
 - A small admin web page (`/admin`) for searching shows, seeing which orderings
   each one has, and setting per-show overrides.
 - In-memory caching with request coalescing, TVDB token renewal, and retries.
@@ -296,7 +299,7 @@ for every option.
 | `IMDB_RATINGS` | `true` | IMDb ratings from IMDb's public dataset (`title.ratings.tsv.gz`, about 9 MB, refreshed daily, cached in `DATA_DIR/imdb`, about 14 MB of memory). Set to `false` to skip the download |
 | `MDBLIST_API_KEY` | | Optional. [MDBList](https://mdblist.com) API key (free account, *Preferences > API*, 1,000 requests a day). Adds Rotten Tomatoes Tomatometer and Popcornmeter scores to shows. Results are kept for a week in `DATA_DIR/mdblist.json` |
 | `MDBLIST_CERTIFIED_KEYWORD` | `certified fresh` | MDBList keyword that marks a Certified Fresh title. Such titles get Plex's Certified Fresh badge instead of the tomato. The match ignores case, spaces and punctuation, so `certified-fresh` also matches. `off` always uses the tomato |
-| `TMDB_API_KEY` | | Optional. TMDB "API Read Access Token" (or v3 API key): adds TMDB ratings and fills in TMDB/IMDb ids TheTVDB lacks |
+| `TMDB_API_KEY` | | Optional. TMDB "API Read Access Token" (or v3 API key): adds TMDB ratings, fills in TMDB/IMDb ids TheTVDB lacks, and finds shows by their TMDB title when TheTVDB's search doesn't |
 | `EPISODE_DETAILS` | `true` | Fetch each episode's full TVDB record (cast, crew, IMDb/TMDB ids) when Plex loads a season. That is one TVDB call per episode, cached. Set to `false` to make fewer TVDB requests |
 | `CACHE_TTL` | `43200` | Seconds to cache TVDB responses |
 | `DATA_DIR` | `./data` (`/data` in Docker) | Where runtime overrides are stored |
@@ -349,6 +352,14 @@ first 20 items, as the Plex spec requires. `includeFields`, `excludeFields`,
 - **Wrong match.** Use **Fix Match** in Plex (it sends `manual=1` and shows
   ranked results), or add `{tvdb-<id>}` to the show's folder name, for example
   `Galaxy Patrol (2001) {tvdb-12345}`.
+- **No match, or Fix Match shows no results.** TheTVDB's search only finds
+  titles that contain every word you search for, so a long English title worded
+  differently from TheTVDB's finds nothing. The agent then searches each half
+  of the title, and TMDB if `TMDB_API_KEY` is set; the log says what it tried.
+  Results found only by a shorter search are listed in Fix Match but matched
+  automatically only when the title is a near-exact match. You can also type
+  `{tvdb-<id>}`, `{tmdb-<id>}` or `{imdb-tt…}` into Fix Match's search box, or
+  add it to the folder name.
 - **Episodes don't line up.** Your files probably follow a different ordering.
   Use the admin page to see which orderings the show has and how many episodes
   each contains, then set an override or move the show to a library with
