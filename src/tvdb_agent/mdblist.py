@@ -6,7 +6,8 @@ by TVDB or IMDb id. Enabled when ``MDBLIST_API_KEY`` is set (free account:
 mdblist.com > Preferences > API; 1,000 requests a day).
 
 Results are kept for a week in ``DATA_DIR/mdblist.json`` so restarts don't
-spend the daily request allowance again.
+spend the daily request allowance again. In multi-user mode the cache is
+shared, but each lookup is made with the requesting user's own key.
 
 MDBList has no "Certified Fresh" field, but certified titles carry a
 Certified Fresh keyword (``append_to_response=keyword``, same request). Those
@@ -24,6 +25,7 @@ import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import NamedTuple
 
 import httpx
 
@@ -108,10 +110,15 @@ class _Unavailable(Exception):
     pass
 
 
+class KeyCheck(NamedTuple):
+    ok: bool | None  # None: MDBList could not be reached, so the key is untested
+    message: str
+
+
 class MDBListClient:
     def __init__(
         self,
-        api_key: str,
+        api_key: str | None,
         data_dir: str | os.PathLike | None = None,
         *,
         base_url: str = BASE_URL,
@@ -121,13 +128,14 @@ class MDBListClient:
         max_concurrency: int = 4,
         certified_keyword: str | None = CERTIFIED_KEYWORD,
     ) -> None:
-        self.api_key = api_key.strip()
+        self.api_key = (api_key or "").strip()  # default key; a lookup can pass the user's own
         self.certified_keyword = certified_keyword
         self.ttl = ttl
         self._http = httpx.AsyncClient(base_url=base_url.rstrip("/"), timeout=timeout, transport=transport,
                                        headers={"Accept": "application/json", "User-Agent": "tvdb-custom-agent"})
         self._sem = asyncio.Semaphore(max_concurrency)
-        self._paused_until = 0.0
+        self._paused_until: dict[str, float] = {}  # per key
+        self.key_errors: dict[str, str] = {}  # last problem MDBList reported for a key
         self._inflight: dict[str, asyncio.Future] = {}
         self.path = Path(data_dir) / "mdblist.json" if data_dir else None
         self._cache: dict[str, dict] = self._load()
@@ -164,37 +172,74 @@ class MDBListClient:
         await self._http.aclose()
 
     # ------------------------------------------------------------- lookup
-    async def _request(self, path: str) -> dict:
-        if time.time() < self._paused_until:
+    async def _request(self, path: str, api_key: str) -> dict:
+        if time.time() < self._paused_until.get(api_key, 0):
             raise _Unavailable("paused")
         async with self._sem:
             try:
-                resp = await self._http.get(path, params={"apikey": self.api_key, "append_to_response": "keyword"})
+                resp = await self._http.get(path, params={"apikey": api_key, "append_to_response": "keyword"})
             except httpx.HTTPError as exc:
-                raise _Unavailable(f"MDBList {path} failed: {exc}") from exc
+                raise _Unavailable(f"MDBList {path} failed: {type(exc).__name__}") from exc
         if resp.status_code == 404:
             return {}
         if resp.status_code in (401, 403):
-            self._paused_until = time.time() + 600
-            log.error("MDBList rejected MDBLIST_API_KEY (%s): %s", resp.status_code, resp.text[:200])
+            self._paused_until[api_key] = time.time() + 600
+            self.key_errors[api_key] = "MDBList rejected this API key"
+            if api_key == self.api_key:
+                log.error("MDBList rejected MDBLIST_API_KEY (%s): %s", resp.status_code, resp.text[:200])
             raise _Unavailable("bad key")
         if resp.status_code == 429:
             retry = resp.headers.get("Retry-After", "")
             wait = float(retry) if retry.isdigit() else 3600
-            self._paused_until = time.time() + min(wait, 6 * 3600)
-            log.warning("MDBList request limit reached; Rotten Tomatoes ratings paused for %d min", wait // 60)
+            self._paused_until[api_key] = time.time() + min(wait, 6 * 3600)
+            self.key_errors[api_key] = "Daily MDBList request limit reached"
+            if api_key == self.api_key:
+                log.warning("MDBList request limit reached; Rotten Tomatoes ratings paused for %d min", wait // 60)
             raise _Unavailable("rate limited")
         if resp.status_code >= 400:
             raise _Unavailable(f"MDBList {path} -> {resp.status_code}")
         data = resp.json()
         if isinstance(data, dict) and data.get("error"):
             raise _Unavailable(f"MDBList {path}: {data['error']}")
+        self.key_errors.pop(api_key, None)
         return data if isinstance(data, dict) else {}
 
-    async def show_scores(self, tvdb_id: int | None, imdb_id: str | None = None) -> RTScores:
-        """Rotten Tomatoes scores of a show, by TVDB id (falling back to IMDb id)."""
+    async def check_key(self, api_key: str) -> KeyCheck:
+        """Ask MDBList whether ``api_key`` works (costs no lookup)."""
+        api_key = api_key.strip()
+        try:
+            async with self._sem:
+                resp = await self._http.get("/user", params={"apikey": api_key})
+        except httpx.HTTPError as exc:
+            return KeyCheck(None, f"Could not reach MDBList ({type(exc).__name__})")
+        if resp.status_code in (401, 403):
+            return KeyCheck(False, "MDBList rejected this API key")
+        if resp.status_code >= 400:
+            return KeyCheck(None, f"MDBList answered {resp.status_code}")
+        try:
+            data = resp.json()
+        except ValueError:
+            data = {}
+        if isinstance(data, dict) and data.get("error"):
+            return KeyCheck(False, f"MDBList: {data['error']}")
+        self._paused_until.pop(api_key, None)
+        self.key_errors.pop(api_key, None)
+        limit = data.get("api_requests") if isinstance(data, dict) else None
+        return KeyCheck(True, f"Key works ({limit} requests a day)" if limit else "Key works")
+
+    def forget_key(self, api_key: str | None) -> None:
+        if api_key:
+            self._paused_until.pop(api_key, None)
+            self.key_errors.pop(api_key, None)
+
+    async def show_scores(self, tvdb_id: int | None, imdb_id: str | None = None, api_key: str | None = None) -> RTScores:
+        """Rotten Tomatoes scores of a show, by TVDB id (falling back to IMDb id).
+
+        Cached scores are returned whichever key fetched them; a lookup uses
+        ``api_key`` (the user's own) or the default key."""
         key = f"tvdb:{tvdb_id}" if tvdb_id else f"imdb:{imdb_id}"
-        if not tvdb_id and not imdb_id:
+        api_key = (api_key or self.api_key).strip()
+        if (not tvdb_id and not imdb_id) or not api_key:
             return RTScores()
         hit = self._cache.get(key)
         if hit and hit.get("v") == CACHE_VERSION and time.time() - hit.get("t", 0) < self.ttl:
@@ -206,7 +251,7 @@ class MDBListClient:
         self._inflight[key] = future
         store = False
         try:
-            scores = await self._fetch(tvdb_id, imdb_id)
+            scores = await self._fetch(tvdb_id, imdb_id, api_key)
             store = True
         except _Unavailable as exc:
             log.debug("%s", exc)
@@ -225,10 +270,10 @@ class MDBListClient:
         future.set_result(scores)
         return scores
 
-    async def _fetch(self, tvdb_id: int | None, imdb_id: str | None) -> RTScores:
+    async def _fetch(self, tvdb_id: int | None, imdb_id: str | None, api_key: str) -> RTScores:
         record: dict = {}
         if tvdb_id:
-            record = await self._request(f"/tvdb/show/{int(tvdb_id)}")
+            record = await self._request(f"/tvdb/show/{int(tvdb_id)}", api_key)
         if not record.get("ratings") and imdb_id:
-            record = await self._request(f"/imdb/show/{imdb_id}")
+            record = await self._request(f"/imdb/show/{imdb_id}", api_key)
         return parse_scores(record, self.certified_keyword)

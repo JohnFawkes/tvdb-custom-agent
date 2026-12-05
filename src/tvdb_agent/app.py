@@ -21,6 +21,7 @@ from .customize import Customization
 from .overrides import GLOBAL, OverrideStore, OverrideStoreError
 from .imdb import IMDbRatings
 from .plex import PlexClient, PlexError, agent_title, default_profile_names, register, resolve_profiles
+from .plextv import PlexTV
 from .mdblist import MDBListClient
 from .tmdb import TMDBClient
 from .service import Agent, BadRequest, Ctx, NotFound
@@ -30,6 +31,7 @@ log = logging.getLogger("tvdb_agent")
 
 DEFAULT_CHILD_PAGE = 20  # Plex: no paging headers -> first 20 children
 _REPEATED_PREFIX = re.compile(r"^(/profiles/[A-Za-z0-9]+)(?:\1)+(?=/|$)")
+_SECRET_PARAM = re.compile(r"(?i)((?:^|&)(?:token|x-plex-token|apikey)=)[^&]*")
 
 
 class ProfilePrefixMiddleware:
@@ -77,8 +79,10 @@ def create_app(
     imdb_transport: Any = None,
     tmdb_transport: Any = None,
     mdblist_transport: Any = None,
+    plextv_transport: Any = None,
 ) -> FastAPI:
     settings = settings or load_settings()
+    multi = settings.multi_user.enabled
     owns_client = tvdb is None
     if tvdb is None:
         tvdb = TVDBClient(
@@ -98,27 +102,52 @@ def create_app(
     )
     tmdb = TMDBClient(settings.tmdb_api_key, transport=tmdb_transport) if settings.tmdb_api_key else None
     mdblist = (
-        MDBListClient(settings.mdblist_api_key, settings.data_dir, transport=mdblist_transport,
+        # Multi-user: no shared key; each user's lookups use their own, but share the cache.
+        MDBListClient(None if multi else settings.mdblist_api_key, settings.data_dir, transport=mdblist_transport,
                       certified_keyword=settings.mdblist_certified_keyword)
-        if settings.mdblist_api_key else None
+        if settings.mdblist_api_key or multi else None
     )
     agent = Agent(settings, tvdb, overrides, imdb=imdb, tmdb=tmdb, mdblist=mdblist)
+    # Features this server can provide: on in the settings and with a client to provide them.
+    offered = settings.features.limited_to({"imdb": imdb is not None, "tmdb": tmdb is not None,
+                                            "mdblist": mdblist is not None})
+    users_state = None
+    if multi:
+        from .multiuser import MultiUserState
+        from .users import Keyring, UserStore, load_secret
+
+        keyring = Keyring(load_secret(settings))
+        users_state = MultiUserState(
+            settings, UserStore(settings.data_dir, keyring), keyring, mdblist, offered,
+            PlexTV(keyring.plex_client_id, settings.title, transport=plextv_transport),
+            plex_transport=plex_transport,
+        )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         if not settings.tvdb_api_key:
             log.error("TVDB_API_KEY is not set - every metadata request will fail")
-        if not settings.admin_token:
+        if multi:
+            log.info("Multi-user mode: %d users; sign-in and personal agent URLs at %s/account",
+                     users_state.users.count(), settings.public_url)  # type: ignore[union-attr]
+            if not settings.admin_token:
+                log.warning("ADMIN_TOKEN is not set - the /admin page is turned off in multi-user mode")
+            if settings.mdblist_api_key:
+                log.info("MDBLIST_API_KEY is not used in multi-user mode; each user enters their own key")
+        elif not settings.admin_token:
             log.warning("ADMIN_TOKEN is not set - the /admin page is open to anyone who can reach this server")
         for p in settings.all_profiles():
-            log.info("Provider %-45s at %s/", p.identifier, p.base_path)
+            log.info("Provider %-45s at %s%s/", p.identifier, "/u/<user>" if multi else "", p.base_path)
         if imdb is not None:
             imdb.start()  # loads/downloads the IMDb ratings dataset in the background
         log.info("Ratings: IMDb dataset %s, TMDB %s, Rotten Tomatoes %s",
                  "on" if imdb is not None else "off",
                  "on" if tmdb is not None else "off (no TMDB_API_KEY)",
+                 "with each user's MDBList key" if multi else
                  "on" if mdblist is not None else "off (no MDBLIST_API_KEY)")
         yield
+        if users_state is not None:
+            await users_state.aclose()
         if imdb is not None:
             await imdb.aclose()
         if tmdb is not None:
@@ -133,6 +162,7 @@ def create_app(
     app.state.settings = settings
     app.state.agent = agent
     app.state.overrides = overrides
+    app.state.multi_user = users_state
     app.add_middleware(ProfilePrefixMiddleware)
 
     # ------------------------------------------------------ error handling
@@ -168,9 +198,16 @@ def create_app(
         started = time.perf_counter()
         response = await call_next(request)
         elapsed = (time.perf_counter() - started) * 1000
-        log.info("%s %s%s -> %s (%.0f ms)", request.method, request.url.path,
-                 f"?{request.url.query}" if request.url.query else "", response.status_code, elapsed)
+        user = request.scope.get("tvdb_user")
+        query = _SECRET_PARAM.sub(r"\1***", request.url.query)
+        log.info("%s %s%s%s -> %s (%.0f ms)", request.method, f"[user {user.id}] " if user else "", request.url.path,
+                 f"?{query}" if query else "", response.status_code, elapsed)
         return response
+
+    if users_state is not None:
+        from .multiuser import install
+
+        install(app, users_state)  # added last: runs first, before the request log sees the path
 
     # ------------------------------------------------------------ helpers
     def profile_of(request: Request) -> Profile:
@@ -183,11 +220,14 @@ def create_app(
     def ctx_of(request: Request, body: dict | None = None) -> Ctx:
         body = body or {}
         prof = profile_of(request)
+        user = request.scope.get("tvdb_user")  # multi-user mode: set from the /u/<token> URL
         return agent.make_ctx(
             prof,
             language=_param(request, "X-Plex-Language") or body.get("X-Plex-Language"),
             country=_param(request, "X-Plex-Country") or body.get("X-Plex-Country"),
             episode_order=request.query_params.get("episodeOrder") or body.get("episodeOrder"),
+            features=user.features(offered) if user is not None else offered,
+            mdblist_key=user.mdblist_key if user is not None else None,
         )
 
     def container(ctx: Ctx, items: list[dict], *, offset: int = 0, total: int | None = None,
@@ -302,6 +342,7 @@ def create_app(
             "imdbRatings": imdb.status() if imdb is not None else None,
             "tmdbConfigured": tmdb is not None,
             "mdblistConfigured": mdblist is not None,
+            "multiUser": multi,
         }
 
     @app.get("/profiles", include_in_schema=False)
@@ -311,6 +352,8 @@ def create_app(
     # -------------------------------------------------------------- admin
     def require_admin(request: Request) -> None:
         if not settings.admin_token:
+            if multi:
+                raise HTTPException(status_code=403, detail="Set ADMIN_TOKEN to use the admin page in multi-user mode")
             return
         supplied = request.headers.get("X-Admin-Token") or request.query_params.get("token")
         auth = request.headers.get("Authorization") or ""
@@ -342,6 +385,7 @@ def create_app(
             "profiles": [_profile_info(p) for p in settings.all_profiles()],
             "orders": [{"slug": o.slug, "plexId": o.plex_id, "title": o.title} for o in orders.ORDERS],
             "cacheEntries": len(agent.tvdb.cache),
+            "multiUser": multi,
         }
 
     @app.get("/admin/api/overrides", include_in_schema=False)
@@ -439,6 +483,8 @@ def create_app(
         """Create/update one Plex agent per profile, so each ordering can be
         picked in a library's Agent setting."""
         require_admin(request)
+        if multi:
+            raise HTTPException(status_code=400, detail="In multi-user mode, sign in at /account and add your agent URLs from there")
         try:
             payload = await request.json()
         except json.JSONDecodeError:
@@ -466,6 +512,32 @@ def create_app(
         finally:
             await client.aclose()
         return {"ok": all(r.error is None for r in results), "results": [r.as_dict() for r in results]}
+
+    if users_state is not None:
+        from .multiuser import admin_users_view
+
+        @app.get("/admin/api/users", include_in_schema=False)
+        async def admin_users(request: Request):
+            require_admin(request)
+            return {"users": admin_users_view(users_state)}
+
+        @app.post("/admin/api/users/{user_id}/{action}", include_in_schema=False)
+        async def admin_user_action(request: Request, user_id: int, action: str):
+            require_admin(request)
+            if action not in ("disable", "enable"):
+                raise HTTPException(status_code=404, detail="unknown action")
+            if not users_state.users.set_disabled(user_id, action == "disable"):
+                raise HTTPException(status_code=404, detail="no such user")
+            log.info("Admin %sd user %s", action, user_id)
+            return {"users": admin_users_view(users_state)}
+
+        @app.delete("/admin/api/users/{user_id}", include_in_schema=False)
+        async def admin_delete_user(request: Request, user_id: int):
+            require_admin(request)
+            if not users_state.users.delete(user_id):
+                raise HTTPException(status_code=404, detail="no such user")
+            log.info("Admin deleted user %s", user_id)
+            return {"users": admin_users_view(users_state)}
 
     @app.post("/admin/api/cache/clear", include_in_schema=False)
     async def admin_clear_cache(request: Request, series_id: int | None = None):

@@ -46,7 +46,9 @@ class PlexClient:
         *,
         transport: httpx.AsyncBaseTransport | None = None,
         timeout: float = 30.0,
+        show_body: bool = True,  # include Plex's error text in PlexError messages
     ) -> None:
+        self.show_body = show_body
         headers = {"Accept": "application/json", "X-Plex-Product": "tvdb-custom-agent"}
         if token:
             headers["X-Plex-Token"] = token
@@ -60,15 +62,20 @@ class PlexClient:
         try:
             resp = await self._http.request(method, path, params=params)
         except httpx.HTTPError as exc:
-            raise PlexError(f"could not reach Plex at {self.base_url}: {exc}") from exc
+            raise PlexError(f"could not reach Plex at {self.base_url}: {exc if self.show_body else type(exc).__name__}") from exc
         if resp.status_code == 401:
             raise PlexError("Plex rejected the request (401): check the Plex token")
         if resp.status_code >= 400:
-            text = " ".join(resp.text.split())[:300]
-            raise PlexError(f"Plex returned {resp.status_code} for {method} {path}: {text}")
+            text = " ".join(resp.text.split())[:300] if self.show_body else ""
+            raise PlexError(f"Plex returned {resp.status_code} for {method} {path}" + (f": {text}" if text else ""))
         if not resp.content or "json" not in resp.headers.get("content-type", ""):
             return {}
         return resp.json()
+
+    async def identity(self) -> str | None:
+        """The server's machine identifier."""
+        data = await self._call("GET", "/identity")
+        return (data.get("MediaContainer") or {}).get("machineIdentifier")
 
     async def providers(self) -> list[dict]:
         data = await self._call("GET", "/media/providers/metadata")
@@ -151,9 +158,17 @@ def resolve_profiles(settings: Settings, names: list[str] | None) -> list[Profil
 
 
 async def register(
-    plex: PlexClient, settings: Settings, profiles: list[Profile], agent_url: str
+    plex: PlexClient,
+    settings: Settings,
+    profiles: list[Profile],
+    agent_url: str,
+    owned_prefix: str | None = None,
 ) -> list[Registration]:
-    """Create or update one provider + agent group per profile in Plex."""
+    """Create or update one provider + agent group per profile in Plex.
+
+    With ``owned_prefix``, an existing provider with the same identifier is
+    only updated if its URL starts with that prefix (multi-user mode: never
+    take over a provider that points at someone's own agent)."""
     if not agent_url or not agent_url.startswith(("http://", "https://")):
         raise ValueError("agent URL must be the http(s) address Plex uses to reach this agent")
     existing_providers = {p.get("identifier"): p for p in await plex.providers()}
@@ -173,7 +188,13 @@ async def register(
                 reg.providerId, reg.provider = created.get("id"), "created"
             else:
                 reg.providerId = current.get("id")
-                if (current.get("uri") or "").rstrip("/") != reg.uri.rstrip("/"):
+                current_uri = (current.get("uri") or "").rstrip("/")
+                if owned_prefix and current_uri != reg.uri.rstrip("/") and not current_uri.startswith(owned_prefix):
+                    raise PlexError(
+                        f"Plex already has a provider with the identifier {prof.identifier}, at {current_uri or 'another URL'}. "
+                        "Remove it in Plex (Settings > Metadata Agents) to use this one instead."
+                    )
+                if current_uri != reg.uri.rstrip("/"):
                     await plex.update_provider(int(current["id"]), reg.uri)
                     reg.provider = "updated"
                 else:

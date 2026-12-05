@@ -51,7 +51,13 @@
     </div>
   </section>
 
-  <section>
+  <section id="usersBox" hidden>
+    <h2>Users</h2>
+    <p class="muted">Multi-user mode: people sign in at <a href="/account">/account</a> and get their own agent URL. Disabling a user stops their URL answering; deleting removes their settings and MDBList key.</p>
+    <div class="scroll"><table id="users"><thead><tr><th>User</th><th>Joined</th><th>Last request</th><th>Requests</th><th>MDBList key</th><th>Turned off</th><th></th></tr></thead><tbody></tbody></table></div>
+  </section>
+
+  <section id="registerBox">
     <h2>Register in Plex</h2>
     <p class="muted">Adds one Plex agent per episode ordering. Afterwards, pick the ordering for a TV library in Plex under
       <em>Edit library &gt; Advanced &gt; Agent</em>, then run <em>Refresh All Metadata</em>. Single shows can still be switched
@@ -67,7 +73,7 @@
     <div class="scroll"><table id="plexResults" hidden><thead><tr><th>Agent in Plex</th><th>Provider URL</th><th>Result</th></tr></thead><tbody></tbody></table></div>
   </section>
 
-  <section>
+  <section id="urlsBox">
     <h2>Provider URLs</h2>
     <p class="muted">Each URL is a separate provider with its own default episode ordering. <em>Register in Plex</em> adds them for you.</p>
     <div class="scroll"><table id="profiles"><thead><tr><th>URL</th><th>Identifier</th><th>Default order</th></tr></thead><tbody></tbody></table></div>
@@ -125,11 +131,30 @@ async function loadStatus() {
   status = await api("/admin/api/status");
   if (status.authRequired) $("auth").hidden = false;
   if (!status.tvdbConfigured) msg("TVDB_API_KEY is not configured.");
+  $("usersBox").hidden = !status.multiUser;
+  $("registerBox").hidden = !!status.multiUser;
+  $("urlsBox").hidden = !!status.multiUser;
   const base = (status.publicUrl || location.origin).replace(/\/$/, "");
   $("profiles").tBodies[0].innerHTML = status.profiles.map(p =>
     `<tr><td><code>${esc(base + (p.path === "/" ? "" : p.path))}</code></td><td><code>${esc(p.identifier)}</code></td><td>${esc(p.episodeOrder)}</td></tr>`).join("");
   $("scope").innerHTML = `<option value="global">All providers</option>` +
     status.profiles.filter(p => p.name).map(p => `<option value="${esc(p.name)}">${esc(p.name)}</option>`).join("");
+}
+
+function when(ts) { return ts ? new Date(ts * 1000).toLocaleString() : "never"; }
+
+function renderUsers(users) {
+  $("users").tBodies[0].innerHTML = users.map(u =>
+    `<tr><td>${esc(u.username)}${u.disabled ? " <span class='warn'>(disabled)</span>" : ""}</td><td>${esc(when(u.createdAt))}</td>` +
+    `<td>${esc(when(u.lastSeen))}</td><td>${u.requests}</td><td>${u.mdblistKey ? "yes" : ""}</td><td class="muted">${esc(u.featuresOff.join(", "))}</td>` +
+    `<td class="row"><button class="secondary" data-user="${u.id}" data-action="${u.disabled ? "enable" : "disable"}">${u.disabled ? "Enable" : "Disable"}</button>` +
+    `<button class="secondary" data-user="${u.id}" data-action="delete">Delete</button></td></tr>`).join("")
+    || `<tr><td colspan="7" class="muted">Nobody has signed in yet.</td></tr>`;
+}
+
+async function loadUsers() {
+  if (!status || !status.multiUser) return;
+  renderUsers((await api("/admin/api/users")).users);
 }
 
 async function loadOverrides() {
@@ -184,6 +209,16 @@ $("saveOverride").onclick = async () => {
 document.addEventListener("click", async (e) => {
   const open = e.target.closest("[data-open]");
   if (open) { try { await openSeries(open.dataset.open); } catch (err) { msg(err.message); } }
+  const userBtn = e.target.closest("[data-user]");
+  if (userBtn) {
+    const {user, action} = userBtn.dataset;
+    if (action === "delete" && !confirm("Delete this user? Their agent URL stops working.")) return;
+    try {
+      const res = action === "delete" ? await api(`/admin/api/users/${user}`, {method: "DELETE"})
+        : await api(`/admin/api/users/${user}/${action}`, {method: "POST"});
+      renderUsers(res.users);
+    } catch (err) { msg(err.message); }
+  }
   const del = e.target.closest("[data-del]");
   if (del) {
     try { await api(`/admin/api/overrides/${del.dataset.del}`, {method: "DELETE"}); await loadOverrides(); }
@@ -224,7 +259,7 @@ $("registerPlex").onclick = async () => {
 };
 
 async function init() {
-  try { await loadStatus(); await loadPlex(); await loadOverrides(); msg(status && !status.tvdbConfigured ? "TVDB_API_KEY is not configured." : ""); }
+  try { await loadStatus(); await loadUsers(); if (!status.multiUser) await loadPlex(); await loadOverrides(); msg(status && !status.tvdbConfigured ? "TVDB_API_KEY is not configured." : ""); }
   catch (e) { msg(e.message); }
 }
 init();

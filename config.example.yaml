@@ -92,6 +92,17 @@ plex:
   # token: "your-plex-token"
   # server.public_url above is used as the agent URL Plex should call.
 
+# Multi-user mode: host one agent for many Plex servers (see the README).
+# People sign in with Plex at public_url/account and get a private agent URL.
+# Needs server.public_url and server.admin_token.
+multi_user:
+  enabled: false
+  # secret_key: "long-random-string"   # default: generated in data_dir/secret.key (back it up)
+  # allowed_users: ["alice", "bob@example.com"]   # Plex usernames or emails; empty = anyone
+  # max_users: 0                       # 0 = no limit
+  # rate_limit: 600                    # requests a minute per user; 0 = no limit
+  # max_concurrent: 4                  # requests handled at once per user
+
 cache:
   ttl: 43200                       # seconds TVDB responses are cached (12 h)
   max_entries: 4096
