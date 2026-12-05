@@ -32,6 +32,10 @@ services:
       # PLEX_URL: "http://192.168.1.10:32400"    # Plex as this agent reaches it
       # PLEX_TOKEN: "${PLEX_TOKEN:-}"            # or type it on the admin page
       # LOG_LEVEL: "DEBUG"                  # logs every request body Plex sends
+      # Multi-user mode (host it for others; see the README). Needs PUBLIC_URL (https) and ADMIN_TOKEN:
+      # MULTI_USER: "true"
+      # PROVIDER_IDENTIFIER: "tv.plex.agents.custom.tvdbhosted"
+      # MULTI_USER_ALLOWED_USERS: "alice,bob@example.com"   # empty = anyone can sign up
     volumes:
-      - ./data:/data                        # runtime per-show overrides (overrides.json)
+      - ./data:/data                        # overrides.json; in multi-user mode also users.db and secret.key
       - ./config:/config                    # optional config.yaml (see config.example.yaml)

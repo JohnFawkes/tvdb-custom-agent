@@ -50,6 +50,10 @@ alternate DVD and alternate 2. You can choose the ordering **per library and per
   TheTVDB id of most shows).
 - A small admin web page (`/admin`) for searching shows, seeing which orderings
   each one has, and setting per-show overrides.
+- Optional [multi-user mode](#hosting-it-for-others-multi-user-mode): host one
+  agent for many Plex servers. People sign in with Plex, get a private agent URL,
+  pick the features they want and bring their own MDBList key; everyone shares
+  your TheTVDB key and cache.
 - In-memory caching with request coalescing, TVDB token renewal, and retries.
 
 ## Requirements
@@ -277,6 +281,74 @@ new numbering applies on the next refresh.
 
 The admin page shows, for each provider URL, which ordering a show will use and why.
 
+## Hosting it for others (multi-user mode)
+
+One agent can serve many Plex servers. In multi-user mode it uses your TheTVDB
+key and one shared cache for everybody, so a show that one person's Plex has
+already loaded costs nobody another TheTVDB request. People don't need their own
+TheTVDB key and don't run anything themselves:
+
+1. They open `PUBLIC_URL/account` and **sign in with Plex**.
+2. They get a private agent URL, `PUBLIC_URL/u/<secret>`, plus one per ordering
+   (`…/u/<secret>/profiles/dvd`). **Add to Plex** adds them to a server they own
+   (the server needs Plex Remote Access, so the agent can reach it), or they copy
+   the URLs into Plex by hand.
+3. They choose the features they want: IMDb ratings, TMDB ratings and ids,
+   Rotten Tomatoes scores, the Certified Fresh badge, episode cast and crew,
+   theme music and season titles. They can only turn off what the server offers.
+4. Rotten Tomatoes scores use **their own MDBList key**, entered on the account
+   page. Scores already fetched with anyone's key are shared, so most shows cost
+   them no MDBList request. `MDBLIST_API_KEY` is not used in this mode.
+
+Plex sends a provider nothing that identifies the server or account, so the
+secret in the URL is what tells users apart. Anyone with someone's URL gets
+metadata as them. People can get a new URL from the account page at any time.
+
+To turn it on:
+
+```yaml
+server:
+  public_url: "https://tvdb.example.com"   # required; put it behind an HTTPS reverse proxy
+  admin_token: "change-me"                 # required for /admin in this mode
+provider:
+  identifier: "tv.plex.agents.custom.tvdbhosted"  # so it doesn't clash with self-hosted copies
+multi_user:
+  enabled: true
+  # allowed_users: ["alice", "bob@example.com"]  # Plex usernames or emails; empty = anyone
+  # max_users: 50
+```
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `MULTI_USER` | `false` | Turn on multi-user mode. Needs `PUBLIC_URL` |
+| `SECRET_KEY` | *(generated)* | Signs sign-in cookies, derives everyone's agent URLs and encrypts their MDBList keys. If unset, one is generated in `DATA_DIR/secret.key`. Back it up with `DATA_DIR/users.db`: if it changes, every user's URL changes and saved MDBList keys can't be read |
+| `MULTI_USER_ALLOWED_USERS` | | Comma-separated Plex usernames or emails allowed to sign up. Empty means anyone |
+| `MULTI_USER_MAX_USERS` | `0` | Stop new sign-ups at this many users (`0` = no limit) |
+| `MULTI_USER_RATE_LIMIT` | `600` | Requests a minute per user. Requests over it wait their turn, up to 15 seconds, then get `429`. `0` turns the limit off |
+| `MULTI_USER_MAX_CONCURRENT` | `4` | Requests handled at once per user, so one big library refresh can't hold up everyone else |
+
+What it stores, in `DATA_DIR/users.db`: each user's Plex account id and
+username, a hash of their URL secret, their feature choices, their MDBList key
+(encrypted), and a request count with the time of the last request. Plex tokens
+are not stored: the token from sign-in is kept, encrypted, in the user's sign-in
+cookie only, for listing their servers and **Add to Plex**. **Add to Plex** only
+contacts public addresses, never private or local ones. The request log shows
+`[user 7]` instead of URL secrets. Matching still logs the show titles Plex asks
+for. Users can delete their account, which deletes their row.
+
+The admin page (`/admin`) lists users and can disable or delete them. Per-show
+overrides and profiles from `config.yaml` apply to every user.
+
+Before you open it to the public, read the terms of the data you serve:
+
+- **TheTVDB**: the account page shows the attribution TheTVDB asks for. Check
+  [TheTVDB's API terms](https://thetvdb.com/api-information) and the
+  [v4 API README](https://github.com/thetvdb/v4-api) to see which license fits
+  your project, for example whether it makes money.
+- **IMDb**: the ratings dataset is for personal and non-commercial use. Set
+  `IMDB_RATINGS=false` if that doesn't fit how you host it.
+- **TMDB**: the account page shows TMDB's required notice when `TMDB_API_KEY` is set.
+
 ## Configuration
 
 Settings come from environment variables and/or a YAML file
@@ -288,7 +360,7 @@ for every option.
 |---|---|---|
 | `TVDB_API_KEY` | *(required)* | TheTVDB v4 API key |
 | `TVDB_PIN` | | Subscriber PIN for user-supported keys |
-| `ADMIN_TOKEN` | | Protects `/admin` and `/admin/api/*`. If unset, the admin page is open |
+| `ADMIN_TOKEN` | | Protects `/admin` and `/admin/api/*`. If unset, the admin page is open (in multi-user mode it is turned off instead) |
 | `PROVIDER_IDENTIFIER` | `tv.plex.agents.custom.tvdbcustomagent` | Provider identifier and GUID scheme. Choose it once: changing it changes every GUID |
 | `PROVIDER_TITLE` | `TVDB Custom Agent` | Name shown in Plex. Each ordering adds a suffix, such as " - DVD order" |
 | `DEFAULT_LANGUAGE` | `en` | Language used when Plex doesn't send one |
@@ -336,6 +408,8 @@ can combine this provider with others in a Plex agent group.
 | GET | `/profiles` | All provider URLs and identifiers |
 | GET | `/health` | Health check |
 | GET | `/admin` | Admin page |
+| GET | `/account` | Multi-user mode: sign in with Plex, agent URLs, features, MDBList key |
+| any | `/u/<secret>/…` | Multi-user mode: the provider API above, as one user |
 | POST | `/admin/api/plex/register` | Register in Plex: `{"plexUrl", "token", "agentUrl", "profiles": ["", "dvd"]}` |
 
 Paging uses `X-Plex-Container-Start` and `X-Plex-Container-Size`, sent as headers
@@ -405,6 +479,9 @@ src/tvdb_agent/
   config.py     env + YAML settings and profiles
   overrides.py  per-show order overrides (config + runtime JSON store)
   plex.py       "Register in Plex": one Plex agent per ordering
+  multiuser.py  multi-user mode: per-user URLs, rate limits, account page API
+  users.py      multi-user mode: user store (SQLite), URL secrets, encryption
+  plextv.py     multi-user mode: sign in with Plex, list a user's servers
   keys.py       ratingKey / GUID helpers, {tvdb-…} folder tag parsing
   matching.py   title normalisation and scoring
   i18n.py       Plex language/country -> TVDB codes

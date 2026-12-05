@@ -1,0 +1,333 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>TVDB Custom Agent</title>
+<style>
+  :root { --bg:#f6f7f9; --fg:#1d2330; --muted:#5d6676; --card:#fff; --line:#dde1e7; --accent:#2f6fde; --warn:#b54708; --ok:#1a7f37; --plex:#e5a00d; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#12151b; --fg:#e6e9ef; --muted:#9aa3b2; --card:#1b2029; --line:#2c3340; --accent:#6b9cff; --warn:#f5a25d; --ok:#56d364; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; font:15px/1.5 system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background:var(--bg); color:var(--fg); }
+  main { max-width: 860px; margin: 0 auto; padding: 24px 16px 64px; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  h2 { font-size: 16px; margin: 0 0 8px; }
+  p { margin: 0 0 10px; }
+  p.sub { margin: 0 0 20px; color: var(--muted); }
+  section { background: var(--card); border:1px solid var(--line); border-radius: 10px; padding: 16px; margin-bottom: 16px; }
+  table { width:100%; border-collapse: collapse; }
+  th, td { text-align:left; padding: 6px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { font-weight: 600; color: var(--muted); font-size: 13px; }
+  code { font: 13px ui-monospace, SFMono-Regular, Menlo, monospace; word-break: break-all; }
+  input, select, button { font: inherit; color: inherit; background: var(--bg); border:1px solid var(--line); border-radius: 6px; padding: 6px 10px; max-width: 100%; }
+  button { cursor: pointer; background: var(--accent); color: #fff; border-color: var(--accent); }
+  button.secondary { background: transparent; color: var(--fg); border-color: var(--line); }
+  button.danger { background: transparent; color: var(--warn); border-color: var(--warn); }
+  button.plex { background: var(--plex); border-color: var(--plex); color: #1f1f1f; font-weight: 600; padding: 8px 16px; }
+  button:disabled { opacity: .6; cursor: default; }
+  .row { display:flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .spread { justify-content: space-between; }
+  .muted { color: var(--muted); }
+  .small { font-size: 13px; }
+  .warn { color: var(--warn); }
+  .ok { color: var(--ok); }
+  .scroll { overflow-x: auto; }
+  .feature { display: grid; grid-template-columns: auto 1fr; gap: 2px 10px; padding: 8px 0; border-bottom: 1px solid var(--line); }
+  .feature:last-child { border-bottom: 0; }
+  .feature input { margin-top: 4px; }
+  .feature .help { grid-column: 2; font-size: 13px; color: var(--muted); }
+  .checks { display: flex; flex-wrap: wrap; gap: 6px 18px; margin: 6px 0 10px; }
+  .checks label { display: flex; gap: 6px; align-items: center; }
+  ol { padding-left: 20px; margin: 0 0 10px; }
+  details summary { cursor: pointer; color: var(--accent); }
+  footer { color: var(--muted); font-size: 13px; margin-top: 24px; }
+  footer p { margin: 0 0 6px; }
+  a { color: var(--accent); }
+  .banner { border-color: var(--warn); color: var(--warn); }
+  #msg:empty { display: none; }
+</style>
+</head>
+<body>
+<main>
+  <h1 id="title">TVDB Custom Agent</h1>
+  <p class="sub">TheTVDB metadata for your Plex TV libraries, with every TheTVDB episode ordering. Nothing to install: sign in with Plex, then add your personal agent URL to your Plex server (Plex Media Server 1.43 or newer).</p>
+
+  <section id="signedOut" hidden>
+    <h2>Sign in</h2>
+    <p>Signing in with Plex creates your personal agent URL. This server learns your Plex username and account id. It doesn't store your Plex token: that is kept encrypted in this browser's sign-in cookie, so this page can list your servers and add the agent to them.</p>
+    <p id="closedNote" class="warn" hidden></p>
+    <div class="row"><button id="signIn" class="plex">Sign in with Plex</button><span id="signInStatus" class="muted"></span></div>
+  </section>
+
+  <div id="signedIn" hidden>
+    <section>
+      <div class="row spread">
+        <div>Signed in as <strong id="username"></strong> <span id="usage" class="muted small"></span></div>
+        <button id="signOut" class="secondary">Sign out</button>
+      </div>
+    </section>
+
+    <section id="disabledBanner" class="banner" hidden>
+      <strong>This account is disabled.</strong> Your agent URLs don't answer. Contact whoever runs this server.
+    </section>
+
+    <section>
+      <h2>1. Add the agent to Plex</h2>
+      <div id="autoAdd" hidden>
+        <p class="muted">Adds one Plex agent per episode ordering to a server you own. The server needs Remote Access, or Plex's relay, so this site can reach it.</p>
+        <div class="row">
+          <select id="server"><option value="">Loading your servers…</option></select>
+          <button id="addToPlex">Add to Plex</button>
+        </div>
+        <p class="muted small" style="margin:10px 0 0">Orderings to add as agents:</p>
+        <div id="profiles" class="checks"></div>
+        <div class="scroll"><table id="addResults" hidden><thead><tr><th>Agent in Plex</th><th>Result</th></tr></thead><tbody></tbody></table></div>
+      </div>
+      <p id="reSignIn" class="muted" hidden>Sign out and in again to let this page add the agent to your Plex server for you, or add it by hand:</p>
+      <details id="manual">
+        <summary>Add it by hand</summary>
+        <ol style="margin-top:8px">
+          <li>In Plex, open <em>Settings &gt; Metadata Agents</em> on your server and add a metadata provider with one of the URLs below.</li>
+          <li>Create an agent that uses that provider.</li>
+          <li>Pick the agent in your TV library's <em>Edit Library &gt; Advanced &gt; Agent</em>, then run <em>Refresh All Metadata</em>.</li>
+        </ol>
+      </details>
+      <p class="muted small" style="margin-top:10px">Then pick the agent for each TV library under <em>Edit Library &gt; Advanced &gt; Agent</em> and run <em>Refresh All Metadata</em>. Single shows can still be switched in the show's <em>Edit &gt; Advanced &gt; Episode ordering</em>.</p>
+    </section>
+
+    <section>
+      <h2>2. Your agent URLs</h2>
+      <p class="warn small">Keep these private. Anyone who has one gets metadata as you, using your settings and your MDBList key.</p>
+      <div class="scroll"><table id="urls"><thead><tr><th>Agent</th><th>URL</th><th></th></tr></thead><tbody></tbody></table></div>
+      <p style="margin:8px 0 0"><label class="small muted"><input type="checkbox" id="showAll"> Show every ordering</label></p>
+    </section>
+
+    <section>
+      <h2>Features</h2>
+      <p class="muted small">Turn off anything you don't want in your metadata. Changes apply the next time Plex refreshes an item.</p>
+      <div id="features"></div>
+    </section>
+
+    <section>
+      <h2>Rotten Tomatoes scores (MDBList)</h2>
+      <p class="muted small">Rotten Tomatoes scores are looked up through <a href="https://mdblist.com" target="_blank" rel="noopener">MDBList</a> with your own API key (free account: <em>Preferences &gt; API</em>, 1,000 requests a day). Scores already fetched for anyone are shared, so most shows cost nothing. Your key is stored encrypted and never shown again.</p>
+      <p id="mdbState" class="small"></p>
+      <div class="row">
+        <input id="mdbKey" type="password" autocomplete="off" placeholder="MDBList API key" size="34">
+        <button id="saveMdb">Save key</button>
+        <button id="clearMdb" class="secondary" hidden>Remove key</button>
+      </div>
+    </section>
+
+    <section>
+      <h2>URL and account</h2>
+      <p class="muted small">A new URL stops the old ones working; add the new one to Plex afterwards (<em>Add to Plex</em> updates the existing agents). Deleting your account removes everything this server stores about you.</p>
+      <div class="row">
+        <button id="rotate" class="secondary">Get a new URL</button>
+        <button id="deleteAccount" class="danger">Delete my account</button>
+      </div>
+    </section>
+  </div>
+
+  <p id="msg" class="warn"></p>
+
+  <footer>
+    <p>Metadata provided by <a href="https://thetvdb.com" target="_blank" rel="noopener">TheTVDB</a>. Please consider adding missing information or subscribing.</p>
+    <p id="tmdbNote" hidden>This product uses the TMDB API but is not endorsed or certified by TMDB.</p>
+    <p id="imdbNote" hidden>IMDb ratings come from IMDb's public datasets.</p>
+    <p>An unofficial community project, not affiliated with or endorsed by TheTVDB, Plex, TMDB, IMDb, Rotten Tomatoes or MDBList.</p>
+  </footer>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+let account = null;
+
+function esc(s) { return String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
+function msg(t, ok) { $("msg").textContent = t || ""; $("msg").className = ok ? "ok" : "warn"; }
+function when(ts) { return ts ? new Date(ts * 1000).toLocaleString() : "never"; }
+
+async function api(path, opts = {}) {
+  opts.headers = Object.assign({"Content-Type": "application/json", "X-Requested-With": "tvdb-agent"}, opts.headers || {});
+  opts.credentials = "same-origin";
+  const res = await fetch(path, opts);
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) { const e = new Error(body.detail || body.error || res.statusText); e.status = res.status; throw e; }
+  return body;
+}
+
+function renderAttribution(a) {
+  $("tmdbNote").hidden = !(a && a.tmdb);
+  $("imdbNote").hidden = !(a && a.imdb);
+}
+
+function render(data) {
+  account = data;
+  $("title").textContent = data.title || "TVDB Custom Agent";
+  renderAttribution(data.attribution);
+  $("signedOut").hidden = data.signedIn;
+  $("signedIn").hidden = !data.signedIn;
+  if (!data.signedIn) {
+    const closed = !data.signupsOpen;
+    $("closedNote").hidden = !(closed || data.inviteOnly);
+    $("closedNote").textContent = closed ? "This server isn't taking new users right now. Existing users can still sign in."
+      : "This server is invite-only: only Plex accounts on its list can sign up.";
+    return;
+  }
+  const u = data.user;
+  $("username").textContent = u.username;
+  $("usage").textContent = `· ${u.requests} requests from Plex, last ${when(u.lastSeen)}`;
+  $("disabledBanner").hidden = !u.disabled;
+
+  $("urls").tBodies[0].innerHTML = data.urls.map((r, i) =>
+    `<tr data-default="${r.default}"${!r.default && !$("showAll").checked ? " hidden" : ""}><td>${esc(r.agent)}</td>` +
+    `<td><code>${esc(r.url)}</code></td><td><button class="secondary" data-copy="${i}">Copy</button></td></tr>`).join("");
+  if (!$("profiles").dataset.filled) {
+    $("profiles").innerHTML = data.urls.map(r =>
+      `<label><input type="checkbox" value="${esc(r.profile)}" ${r.default ? "checked" : ""}> ${esc(r.agent)}</label>`).join("");
+    $("profiles").dataset.filled = "1";
+  }
+
+  $("features").innerHTML = data.features.map(f =>
+    `<label class="feature"><input type="checkbox" data-feature="${esc(f.key)}" ${f.enabled && f.offered ? "checked" : ""} ${f.offered ? "" : "disabled"}>` +
+    `<span>${esc(f.label)}${f.note ? ` <span class="warn small">(${esc(f.note)})</span>` : ""}</span><span class="help">${esc(f.help)}</span></label>`).join("");
+
+  const m = data.mdblist;
+  $("mdbState").innerHTML = m.configured
+    ? (m.problem ? `<span class="warn">Key saved, but: ${esc(m.problem)}</span>` : `<span class="ok">Key saved.</span>`)
+    : `<span class="muted">No key saved.</span>`;
+  $("clearMdb").hidden = !m.configured;
+
+  $("autoAdd").hidden = !data.canAddToPlex;
+  $("reSignIn").hidden = data.canAddToPlex;
+  if (data.canAddToPlex && !$("server").dataset.loaded) loadServers();
+}
+
+async function loadServers() {
+  $("server").dataset.loaded = "1";
+  try {
+    const data = await api("/api/account/servers");
+    $("server").innerHTML = data.servers.length
+      ? data.servers.map(s => `<option value="${esc(s.id)}">${esc(s.name)}</option>`).join("")
+      : `<option value="">No servers you own</option>`;
+    $("addToPlex").disabled = !data.servers.length;
+  } catch (e) {
+    $("server").innerHTML = `<option value="">Couldn't list your servers</option>`;
+    $("addToPlex").disabled = true;
+    msg(e.message);
+  }
+}
+
+async function load() {
+  try { render(await api("/api/account")); }
+  catch (e) { msg(e.message); }
+}
+
+async function finishSignIn() {
+  $("signInStatus").textContent = "Finishing sign-in…";
+  for (let i = 0; i < 60; i++) {
+    try {
+      const res = await api("/api/account/login/check", {method: "POST"});
+      if (res.status === "signed-in") { $("signInStatus").textContent = ""; return true; }
+    } catch (e) { $("signInStatus").textContent = ""; msg(e.message); return false; }
+    await new Promise(r => setTimeout(r, 2000));
+  }
+  $("signInStatus").textContent = "";
+  msg("Sign-in didn't finish. Try again.");
+  return false;
+}
+
+$("signIn").onclick = async () => {
+  msg("");
+  $("signIn").disabled = true;
+  try { const res = await api("/api/account/login", {method: "POST"}); location.href = res.authUrl; }
+  catch (e) { msg(e.message); $("signIn").disabled = false; }
+};
+
+$("signOut").onclick = async () => {
+  try { await api("/api/account/logout", {method: "POST"}); location.replace("/account"); }
+  catch (e) { msg(e.message); }
+};
+
+$("showAll").onchange = () => {
+  for (const tr of $("urls").tBodies[0].rows) tr.hidden = tr.dataset.default !== "true" && !$("showAll").checked;
+};
+
+document.addEventListener("click", async (e) => {
+  const copy = e.target.closest("[data-copy]");
+  if (!copy || !account) return;
+  const url = account.urls[Number(copy.dataset.copy)].url;
+  try { await navigator.clipboard.writeText(url); copy.textContent = "Copied"; setTimeout(() => copy.textContent = "Copy", 1500); }
+  catch (err) { msg("Couldn't copy; select the URL and copy it instead."); }
+});
+
+document.addEventListener("change", async (e) => {
+  const box = e.target.closest("[data-feature]");
+  if (!box) return;
+  msg("");
+  try { render(await api("/api/account/features", {method: "PUT", body: JSON.stringify({features: {[box.dataset.feature]: box.checked}})})); msg("Saved.", true); }
+  catch (err) { msg(err.message); box.checked = !box.checked; }
+});
+
+$("saveMdb").onclick = async () => {
+  const key = $("mdbKey").value.trim();
+  if (!key) { msg("Paste your MDBList API key first."); return; }
+  $("saveMdb").disabled = true;
+  try {
+    const res = await api("/api/account/mdblist", {method: "PUT", body: JSON.stringify({apiKey: key})});
+    $("mdbKey").value = "";
+    render(res);
+    msg(res.message || "Saved.", true);
+  } catch (e) { msg(e.message); }
+  finally { $("saveMdb").disabled = false; }
+};
+
+$("clearMdb").onclick = async () => {
+  try { render(await api("/api/account/mdblist", {method: "DELETE"})); msg("Key removed.", true); }
+  catch (e) { msg(e.message); }
+};
+
+$("addToPlex").onclick = async () => {
+  msg("");
+  const server = $("server").value;
+  const profiles = [...document.querySelectorAll("#profiles input:checked")].map(i => i.value);
+  if (!server) return;
+  if (!profiles.length) { msg("Pick at least one ordering."); return; }
+  $("addToPlex").disabled = true;
+  $("addToPlex").textContent = "Adding…";
+  try {
+    const res = await api("/api/account/register", {method: "POST", body: JSON.stringify({server, profiles})});
+    $("addResults").hidden = false;
+    $("addResults").tBodies[0].innerHTML = res.results.map(r =>
+      `<tr><td>${esc(r.agent)}</td><td class="${r.error ? "warn" : "ok"}">${r.error ? esc(r.error) : `provider ${esc(r.provider)}, agent ${esc(r.group)}`}</td></tr>`).join("");
+    msg(res.ok ? `Added to ${res.server}. Now pick the agent in each TV library's settings and refresh it.` : "Some agents could not be added; see the table.", res.ok);
+  } catch (e) { msg(e.message); }
+  finally { $("addToPlex").disabled = false; $("addToPlex").textContent = "Add to Plex"; }
+};
+
+$("rotate").onclick = async () => {
+  if (!confirm("Get a new URL? Your current agent URLs stop working until you add the new ones to Plex.")) return;
+  try { render(await api("/api/account/rotate", {method: "POST"})); msg("New URL created. Add it to Plex (Add to Plex updates your existing agents).", true); }
+  catch (e) { msg(e.message); }
+};
+
+$("deleteAccount").onclick = async () => {
+  if (!confirm("Delete your account? Your agent URLs stop working and your settings and MDBList key are removed.")) return;
+  try { await api("/api/account", {method: "DELETE"}); location.replace("/account"); }
+  catch (e) { msg(e.message); }
+};
+
+(async () => {
+  const params = new URLSearchParams(location.search);
+  if (params.has("signin")) {
+    history.replaceState(null, "", "/account");
+    $("signedOut").hidden = false;
+    await finishSignIn();
+  }
+  await load();
+})();
+</script>
+</body>
+</html>

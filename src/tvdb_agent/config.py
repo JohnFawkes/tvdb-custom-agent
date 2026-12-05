@@ -43,6 +43,43 @@ class ConfigError(ValueError):
     pass
 
 
+@dataclass(frozen=True)
+class Features:
+    """Optional parts of the metadata. In multi-user mode each user can turn
+    these off for their own server (never on, if the operator turned them off)."""
+
+    imdb: bool = True  # IMDb ratings from IMDb's dataset
+    tmdb: bool = True  # TMDB ratings, missing TMDB/IMDb ids, TMDB search fallback
+    mdblist: bool = True  # Rotten Tomatoes scores via MDBList
+    certified_fresh: bool = True  # Certified Fresh badge on Rotten Tomatoes critic scores
+    episode_details: bool = True  # cast, crew and IMDb ids for every episode
+    theme_music: bool = True  # theme songs from Plex's theme music service
+    season_titles: bool = True  # TVDB season names instead of "Season N"
+
+    @classmethod
+    def names(cls) -> tuple[str, ...]:
+        return tuple(cls.__dataclass_fields__)
+
+    def limited_to(self, choices: dict[str, Any] | None) -> "Features":
+        """These features, minus any the choices turn off."""
+        choices = choices or {}
+        return Features(**{n: getattr(self, n) and choices.get(n, True) is not False for n in self.names()})
+
+
+@dataclass
+class MultiUser:
+    """Hosted mode: many Plex servers share this agent (and its TVDB key and
+    cache). Each user signs in with Plex and gets a private provider URL."""
+
+    enabled: bool = False
+    secret_key: str | None = None  # signs sessions and encrypts stored keys; default: DATA_DIR/secret.key
+    max_users: int = 0  # 0 = no limit
+    allowed_users: list[str] = field(default_factory=list)  # Plex usernames or emails; empty = anyone
+    rate_limit: int = 600  # provider requests per minute per user; 0 = no limit
+    max_concurrent: int = 4  # provider requests handled at once per user
+    session_days: int = 30
+
+
 def _bool(value: Any, default: bool) -> bool:
     if value is None:
         return default
@@ -57,6 +94,14 @@ def _keyword(value: Any) -> str | None:
         return None
     text = str(value).strip()
     return None if text.lower() in {"", "false", "off", "none", "no", "0"} else text
+
+
+def _names(value: Any) -> list[str]:
+    """A list setting given as a YAML list or a comma-separated string."""
+    if not value:
+        return []
+    items = value if isinstance(value, (list, tuple)) else str(value).split(",")
+    return [str(v).strip().lower() for v in items if str(v).strip()]
 
 
 def _parse_overrides(raw: Any, where: str) -> dict[int, str]:
@@ -144,8 +189,22 @@ class Settings:
 
     profiles: dict[str, Profile] = field(default_factory=dict)
     root: Profile | None = None
+    multi_user: MultiUser = field(default_factory=MultiUser)
 
     # ------------------------------------------------------------------
+    @property
+    def features(self) -> Features:
+        """What this server offers. Ratings also need their client (API key or dataset)."""
+        return Features(
+            imdb=self.imdb_ratings,
+            tmdb=bool(self.tmdb_api_key),
+            mdblist=True,
+            certified_fresh=bool(self.mdblist_certified_keyword),
+            episode_details=self.episode_details,
+            theme_music=self.theme_music,
+            season_titles=self.season_titles,
+        )
+
     def profile(self, name: str | None) -> Profile | None:
         if not name:
             return self.root
@@ -228,6 +287,16 @@ def build_settings(data: dict[str, Any], env: bool = True) -> Settings:
     plex = data.get("plex") or {}
     s.plex_url = plex.get("url") or None
     s.plex_token = plex.get("token") or None
+    mu = data.get("multi_user") or {}
+    if not isinstance(mu, dict):
+        mu = {"enabled": mu}
+    s.multi_user.enabled = _bool(mu.get("enabled"), False)
+    s.multi_user.secret_key = mu.get("secret_key") or None
+    s.multi_user.max_users = int(mu.get("max_users") or 0)
+    s.multi_user.allowed_users = _names(mu.get("allowed_users"))
+    s.multi_user.rate_limit = int(mu.get("rate_limit", s.multi_user.rate_limit) or 0)
+    s.multi_user.max_concurrent = int(mu.get("max_concurrent") or s.multi_user.max_concurrent)
+    s.multi_user.session_days = int(mu.get("session_days") or s.multi_user.session_days)
 
     if env:
         s.tvdb_api_key = _env("TVDB_API_KEY") or s.tvdb_api_key
@@ -261,8 +330,25 @@ def build_settings(data: dict[str, Any], env: bool = True) -> Settings:
         s.plex_token = _env("PLEX_TOKEN") or s.plex_token
         if _env("CACHE_TTL"):
             s.cache_ttl = int(_env("CACHE_TTL"))  # type: ignore[arg-type]
+        if _env("MULTI_USER") is not None:
+            s.multi_user.enabled = _bool(_env("MULTI_USER"), False)
+        s.multi_user.secret_key = _env("SECRET_KEY") or s.multi_user.secret_key
+        if _env("MULTI_USER_MAX_USERS") is not None:
+            s.multi_user.max_users = int(_env("MULTI_USER_MAX_USERS"))  # type: ignore[arg-type]
+        if _env("MULTI_USER_ALLOWED_USERS") is not None:
+            s.multi_user.allowed_users = _names(_env("MULTI_USER_ALLOWED_USERS"))
+        if _env("MULTI_USER_RATE_LIMIT") is not None:
+            s.multi_user.rate_limit = int(_env("MULTI_USER_RATE_LIMIT"))  # type: ignore[arg-type]
+        if _env("MULTI_USER_MAX_CONCURRENT") is not None:
+            s.multi_user.max_concurrent = int(_env("MULTI_USER_MAX_CONCURRENT"))  # type: ignore[arg-type]
 
     # ---------------------------------------------------------- validate
+    if s.multi_user.enabled:
+        if not s.public_url or not s.public_url.startswith(("http://", "https://")):
+            raise ConfigError("multi-user mode needs PUBLIC_URL: the https:// address people and Plex use to reach this agent")
+        s.public_url = s.public_url.rstrip("/")
+        if s.multi_user.max_concurrent < 1:
+            raise ConfigError("multi_user.max_concurrent must be at least 1")
     if not IDENTIFIER_RE.match(s.identifier):
         raise ConfigError(
             f"provider identifier '{s.identifier}' must start with '{IDENTIFIER_PREFIX}' "

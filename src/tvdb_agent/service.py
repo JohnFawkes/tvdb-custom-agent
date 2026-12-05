@@ -5,11 +5,11 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, NamedTuple
 
 from . import keys, mapper, matching, orders
-from .config import Profile, Settings
+from .config import Features, Profile, Settings
 from .i18n import CountryTable, to_tvdb_language
 from .imdb import IMDbRatings
 from .mdblist import MDBListClient, RTScores
@@ -62,6 +62,8 @@ class Ctx:
     langs: list[str]
     country: str | None = None
     plex_order: str | None = None  # parsed episodeOrder from Plex
+    features: Features = field(default_factory=Features)
+    mdblist_key: str | None = None  # the user's own MDBList key (multi-user mode)
 
     @property
     def identifier(self) -> str:
@@ -111,6 +113,8 @@ class Agent:
         language: str | None,
         country: str | None,
         episode_order: str | None,
+        features: Features | None = None,
+        mdblist_key: str | None = None,
     ) -> Ctx:
         lang = None
         if not profile.force_language:
@@ -126,6 +130,8 @@ class Agent:
             langs=langs,
             country=(country or "").strip().lower() or None,
             plex_order=orders.parse_order(episode_order),
+            features=features or self.settings.features,
+            mdblist_key=mdblist_key,
         )
 
     async def _static(self) -> None:
@@ -308,7 +314,7 @@ class Agent:
         studios = mapper.companies_of(series.get("companies"), "Studio", "Production Company")
         if studios:
             md["studio"] = studios[0]
-        if self.settings.theme_music:
+        if ctx.features.theme_music:
             md["theme"] = THEME_URL.format(id=sid)
 
         md["Image"] = mapper.flatten_images(images)
@@ -343,8 +349,8 @@ class Agent:
             infos.setdefault(n, SeasonInfo(n, None)).episodes.append(ep)
         return [infos[n] for n in sorted(infos)]
 
-    def _season_title(self, info: SeasonInfo) -> str:
-        if self.settings.season_titles and info.record and (info.record.get("name") or "").strip():
+    def _season_title(self, info: SeasonInfo, ctx: Ctx) -> str:
+        if ctx.features.season_titles and info.record and (info.record.get("name") or "").strip():
             return info.record["name"].strip()
         if info.number == 0:
             return "Specials"
@@ -354,7 +360,7 @@ class Agent:
         sid = int(series["id"])
         show = show or self._show_ref(series, ctx)
         rk = keys.season_key(sid, order, info.number)
-        title = self._season_title(info)
+        title = self._season_title(info, ctx)
         md: dict[str, Any] = {
             "ratingKey": rk,
             "key": ctx.path(rk, "/children"),
@@ -519,9 +525,9 @@ class Agent:
         if not include_children:
             series = await self.series(series_id, ctx)
             _, configured, _ = self.resolve_order(series, ctx)
-            return await self._enrich_show(self.show_metadata(series, ctx, configured), series_id)
+            return await self._enrich_show(self.show_metadata(series, ctx, configured), series_id, ctx)
         series, order, configured, _, seasons = await self._show_context(series_id, ctx)
-        md = await self._enrich_show(self.show_metadata(series, ctx, configured), series_id)
+        md = await self._enrich_show(self.show_metadata(series, ctx, configured), series_id, ctx)
         show = self._show_ref(series, ctx)
         children = [self.season_metadata(series, order, s, ctx, show) for s in seasons]
         md["Children"] = {"size": len(children), "Metadata": children}
@@ -546,21 +552,21 @@ class Agent:
                 md["summary"] = summary
         if include_children:
             season_ref = {"title": md["title"], "thumb": md.get("thumb")}
-            details = await self._episode_details(info.episodes)
+            details = await self._episode_details(info.episodes, ctx)
             eps = [
                 self.episode_metadata(series, order, e, ctx, show, season_ref, details.get(int(e["id"])))
                 for e in info.episodes
             ]
-            await self._enrich_episodes(eps)
+            await self._enrich_episodes(eps, ctx)
             md["Children"] = {"size": len(eps), "Metadata": eps}
         return md
 
-    async def _episode_details(self, episodes: list[dict]) -> dict[int, dict]:
+    async def _episode_details(self, episodes: list[dict], ctx: Ctx) -> dict[int, dict]:
         """Extended TVDB records (cast, crew, IMDb/TMDB ids, ratings) for a
         season's episodes. Plex refreshes a show by fetching each season with
         includeChildren=1 and never asks for single episodes, so the season's
         children have to carry the full episode metadata."""
-        if not self.settings.episode_details or not episodes:
+        if not ctx.features.episode_details or not episodes:
             return {}
 
         async def one(episode_id: int) -> tuple[int, dict | None]:
@@ -601,15 +607,15 @@ class Agent:
             log.debug("episode %s extended unavailable: %s", episode_id, exc)
             extended = None
         md = self.episode_metadata(series, order, ep, ctx, show, season_ref, extended)
-        await self._enrich_episodes([md])
+        await self._enrich_episodes([md], ctx)
         return md
 
     # ---------------------------------------------------- ratings / ids
-    async def _enrich_show(self, md: dict, series_id: int) -> dict:
+    async def _enrich_show(self, md: dict, series_id: int, ctx: Ctx) -> dict:
         """Add IMDb/TMDB ratings and any TMDB/IMDb ids TVDB lacks."""
         try:
             tmdb_value = None
-            if self.tmdb is not None:
+            if self.tmdb is not None and ctx.features.tmdb:
                 known = _guid_map(md)
                 tv: dict = {}
                 if known.get("tmdb"):
@@ -624,15 +630,18 @@ class Agent:
                     _add_guid(md, "imdb", (tv.get("external_ids") or {}).get("imdb_id"))
                     tmdb_value = tmdb_rating(tv)
             rt = None
-            if self.mdblist is not None:
-                rt = await self.mdblist.show_scores(series_id, _guid_map(md).get("imdb"))
-            self._set_ratings(md, tmdb_value, rt)
+            if self.mdblist is not None and ctx.features.mdblist:
+                rt = await self.mdblist.show_scores(series_id, _guid_map(md).get("imdb"), api_key=ctx.mdblist_key)
+                if rt.certified and not ctx.features.certified_fresh:
+                    rt = replace(rt, certified=False)
+            self._set_ratings(md, tmdb_value, ctx, rt)
         except Exception as exc:  # ratings are optional; never fail the request
             log.warning("Could not add ratings for series %s: %s", series_id, exc)
         return md
 
-    async def _enrich_episodes(self, mds: list[dict]) -> list[dict]:
-        use_tmdb = self.tmdb is not None and self.settings.episode_details
+    async def _enrich_episodes(self, mds: list[dict], ctx: Ctx) -> list[dict]:
+        use_tmdb = self.tmdb is not None and ctx.features.tmdb and ctx.features.episode_details
+        use_imdb = self.imdb is not None and ctx.features.imdb
 
         async def one(md: dict) -> None:
             try:
@@ -649,17 +658,18 @@ class Agent:
                                 hit["show_id"], hit.get("season_number", 0), hit.get("episode_number", 0)
                             )
                             _add_guid(md, "imdb", ext.get("imdb_id"))
-                self._set_ratings(md, tmdb_value)
+                self._set_ratings(md, tmdb_value, ctx)
             except Exception as exc:
                 log.warning("Could not add ratings for %s: %s", md.get("ratingKey"), exc)
 
-        if self.imdb is not None or use_tmdb:
+        if use_imdb or use_tmdb:
             await asyncio.gather(*(one(md) for md in mds))
         return mds
 
-    def _set_ratings(self, md: dict, tmdb_value: float | None, rt: RTScores | None = None) -> None:
+    def _set_ratings(self, md: dict, tmdb_value: float | None, ctx: Ctx, rt: RTScores | None = None) -> None:
         ratings = []
-        imdb_value = self.imdb.rating(_guid_map(md).get("imdb")) if self.imdb is not None else None
+        use_imdb = self.imdb is not None and ctx.features.imdb
+        imdb_value = self.imdb.rating(_guid_map(md).get("imdb")) if use_imdb else None
         if imdb_value is not None:
             ratings.append({"image": "imdb://image.rating", "type": "audience", "value": imdb_value})
         if rt is not None:
@@ -686,12 +696,12 @@ class Agent:
             show = self._show_ref(series, ctx)
             season_md = self.season_metadata(series, order, info, ctx, show)
             season_ref = {"title": season_md["title"], "thumb": season_md.get("thumb")}
-            details = await self._episode_details(info.episodes)
+            details = await self._episode_details(info.episodes, ctx)
             eps = [
                 self.episode_metadata(series, order, e, ctx, show, season_ref, details.get(int(e["id"])))
                 for e in info.episodes
             ]
-            return await self._enrich_episodes(eps)
+            return await self._enrich_episodes(eps, ctx)
         return []
 
     async def grandchildren(self, rating_key: str, ctx: Ctx) -> list[dict]:
@@ -802,7 +812,7 @@ class Agent:
             for query in variants:
                 for hit in await self._search_tvdb(query, clean, year, filter_year=False):
                     _add_hit(hits, hit._replace(loose=True))
-        if self._auto_pick(hits.values()) is None and self.tmdb is not None:
+        if self._auto_pick(hits.values()) is None and self.tmdb is not None and ctx.features.tmdb:
             for hit in await self._search_tmdb(clean, year):
                 _add_hit(hits, hit)
         return sorted(hits.values(), key=lambda h: -h.score)

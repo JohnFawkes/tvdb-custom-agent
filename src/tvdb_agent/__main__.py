@@ -39,6 +39,9 @@ def _register_plex(args: argparse.Namespace) -> int:
 
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(message)s")
     settings = load_settings(args.config)
+    if settings.multi_user.enabled:
+        print("error: in multi-user mode each person adds their own agent URL from PUBLIC_URL/account", file=sys.stderr)
+        return 2
     plex_url = args.plex_url or settings.plex_url
     token = args.token or settings.plex_token
     agent_url = args.agent_url or settings.public_url
