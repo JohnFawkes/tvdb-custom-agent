@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import sqlite3
 from urllib.parse import parse_qs, urlparse
 
 import httpx
@@ -19,7 +20,9 @@ from test_rottentomatoes import FakeMDBList, images
 from tvdb_agent.app import create_app
 from tvdb_agent.config import ConfigError, Features, build_settings
 from tvdb_agent.multiuser import MAX_QUEUE_WAIT, RateLimiter, is_public_url
+from tvdb_agent.orders import ORDERS
 from tvdb_agent.tvdb import TVDBClient
+from tvdb_agent.users import Keyring, UserStore
 
 PUBLIC = "https://agent.example"
 CSRF = {"X-Requested-With": "tvdb-agent"}
@@ -450,3 +453,91 @@ def test_single_user_mode_is_unchanged(make_client, tmp_path):
     assert c.get("/account").status_code == 404
     assert c.get("/api/account").status_code == 404
     assert not (tmp_path / "users.db").exists() and not (tmp_path / "secret.key").exists()
+
+
+# ------------------------------------------------------- per-user overrides
+def season_keys(c: TestClient, path: str, **params) -> list[str]:
+    show = one(c.get(path + "/library/metadata/series-1000", params={"includeChildren": 1, **params}))
+    return [s["ratingKey"] for s in show["Children"]["Metadata"]]
+
+
+def test_per_user_overrides(mu):
+    # The operator puts series 1000 in absolute order for everybody.
+    c, plextv, *_ = mu({"show_overrides": {1000: "absolute"}})
+    bob = user_path(sign_in(c, plextv, "bob"))
+    alice_info = sign_in(c, plextv, "alice")
+    alice = user_path(alice_info)
+    assert alice_info["overrides"] == [] and alice_info["orderNames"]["dvd"]
+
+    results = c.get("/api/account/search", params={"q": "Galaxy Patrol"}).json()["results"]
+    assert results[0]["seriesId"] == 1000 and results[0]["title"] == "Galaxy Patrol"
+    show = c.get("/api/account/series/1000").json()
+    assert show["title"] == "Galaxy Patrol" and show["override"] is None
+    assert {o["slug"] for o in show["orders"]} == {"official", "dvd", "absolute"}
+    assert all(o["episodes"] > 0 for o in show["orders"])
+
+    assert c.put("/api/account/overrides/1000", json={"order": "dvd"}).status_code == 403  # CSRF
+    res = c.put("/api/account/overrides/1000", headers=CSRF, json={"order": "DVD"})
+    assert res.status_code == 200, res.text
+    assert [(o["seriesId"], o["order"], o["title"]) for o in res.json()["overrides"]] == [(1000, "dvd", "Galaxy Patrol")]
+    assert c.get("/api/account/series/1000").json()["override"] == "dvd"
+
+    # Alice's choice beats the operator's override and the show's ordering in Plex; Bob keeps the operator's.
+    absolute = next(o.plex_id for o in ORDERS if o.slug == "absolute")
+    assert all("-dvd-" in k for k in season_keys(c, alice))
+    assert all("-dvd-" in k for k in season_keys(c, alice, episodeOrder=absolute))
+    assert all("-absolute-" in k for k in season_keys(c, bob))
+
+    for bad, why in (({"order": "nonsense"}, "unknown episode order"), ({"order": "regional"}, "has no")):
+        res = c.put("/api/account/overrides/1000", headers=CSRF, json=bad)
+        assert res.status_code == 400 and why in res.json()["detail"]
+    assert c.put("/api/account/overrides/424242", headers=CSRF, json={"order": "dvd"}).status_code == 404
+    assert c.get("/api/account/series/424242").status_code == 404
+
+    # "TheTVDB default" is a choice too: it undoes the operator's override for Alice only.
+    c.put("/api/account/overrides/1000", headers=CSRF, json={"order": "default"})
+    assert all("-official-" in k for k in season_keys(c, alice))
+    admin = {"X-Admin-Token": "admin-secret"}
+    users = {u["username"]: u for u in c.get("/admin/api/users", headers=admin).json()["users"]}
+    assert users["alice"]["overrides"] == 1 and users["bob"]["overrides"] == 0
+
+    assert c.delete("/api/account/overrides/1000", headers=CSRF).json() == {"overrides": []}
+    assert c.delete("/api/account/overrides/1000", headers=CSRF).status_code == 404
+    assert all("-absolute-" in k for k in season_keys(c, alice))
+
+
+def test_overrides_go_with_the_account(mu, tmp_path):
+    c, plextv, *_ = mu()
+    sign_in(c, plextv)
+    c.put("/api/account/overrides/1000", headers=CSRF, json={"order": "dvd"})
+    c.delete("/api/account", headers=CSRF)
+    c.close()
+    db = sqlite3.connect(tmp_path / "users.db")
+    assert db.execute("SELECT COUNT(*) FROM overrides").fetchone()[0] == 0
+
+
+def test_override_search_needs_sign_in(mu):
+    c, *_ = mu()
+    assert c.get("/api/account/search", params={"q": "Galaxy"}).status_code == 401
+    assert c.get("/api/account/series/1000").status_code == 401
+
+
+def test_user_store_upgrades_a_version_1_database(tmp_path):
+    db = sqlite3.connect(tmp_path / "users.db")
+    db.executescript("""
+        CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, plex_id INTEGER NOT NULL UNIQUE,
+            username TEXT NOT NULL, nonce TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE,
+            session_version INTEGER NOT NULL DEFAULT 1, mdblist_key TEXT, choices TEXT NOT NULL DEFAULT '{}',
+            disabled INTEGER NOT NULL DEFAULT 0, created_at REAL NOT NULL, last_seen REAL,
+            requests INTEGER NOT NULL DEFAULT 0);
+        INSERT INTO users (plex_id, username, nonce, token_hash, created_at) VALUES (501, 'alice', 'n1', 'h1', 0);
+        PRAGMA user_version = 1;
+    """)
+    db.close()
+    store = UserStore(tmp_path, Keyring("secret"))
+    user = store.by_plex_id(501)
+    assert user is not None and user.overrides == {}
+    store.set_override(user.id, 1000, "dvd", "Galaxy Patrol")
+    assert store.get(user.id).overrides == {1000: "dvd"}
+    assert sqlite3.connect(tmp_path / "users.db").execute("PRAGMA user_version").fetchone()[0] == 2
+    store.close()

@@ -64,6 +64,7 @@ class Ctx:
     plex_order: str | None = None  # parsed episodeOrder from Plex
     features: Features = field(default_factory=Features)
     mdblist_key: str | None = None  # the user's own MDBList key (multi-user mode)
+    user_overrides: dict[int, str] = field(default_factory=dict)  # the user's own per-show orders (multi-user mode)
 
     @property
     def identifier(self) -> str:
@@ -115,6 +116,7 @@ class Agent:
         episode_order: str | None,
         features: Features | None = None,
         mdblist_key: str | None = None,
+        user_overrides: dict[int, str] | None = None,
     ) -> Ctx:
         lang = None
         if not profile.force_language:
@@ -132,6 +134,7 @@ class Agent:
             plex_order=orders.parse_order(episode_order),
             features=features or self.settings.features,
             mdblist_key=mdblist_key,
+            user_overrides=user_overrides or {},
         )
 
     async def _static(self) -> None:
@@ -213,8 +216,9 @@ class Agent:
     def resolve_order(self, series: dict, ctx: Ctx) -> tuple[str, str, str]:
         """Return ``(order_used, configured_order, reason)``.
 
-        Precedence: per-show override > Plex ``episodeOrder`` > profile
-        (library) default > series default.
+        Precedence: the user's own per-show override (multi-user mode) >
+        per-show override > Plex ``episodeOrder`` > profile (library)
+        default > series default.
         """
         sid = int(series["id"])
         available = orders.series_available_orders(series)
@@ -223,7 +227,9 @@ class Agent:
         def concrete(value: str) -> str:
             return default if value == orders.DEFAULT else value
 
-        override, source = self.overrides.lookup(ctx.profile.name, sid)
+        override, source = ctx.user_overrides.get(sid), "user"
+        if not override:
+            override, source = self.overrides.lookup(ctx.profile.name, sid)
         configured = concrete(override or ctx.profile.episode_order)
         reason = f"override ({source})" if override else "profile default"
         if configured not in available and ctx.profile.fallback_to_default_order:
@@ -903,7 +909,8 @@ class Agent:
         year = _int(body.get("year"))
         exact: list[int] = []
         guid_hint = keys.parse_guid(body.get("guid"))
-        hints = ([guid_hint] if guid_hint else []) + keys.parse_tags(title) + keys.parse_tags(body.get("filename"))
+        id_title = keys.parse_id_title(title)
+        hints = [h for h in (guid_hint, id_title) if h] + keys.parse_tags(title) + keys.parse_tags(body.get("filename"))
         for hint in hints:
             sid = await self._series_from_hint(hint, "show")
             if sid and sid not in exact:
@@ -917,7 +924,9 @@ class Agent:
             except NotFound:
                 exact = []
 
-        found = [] if (exact and not manual) else await self._search(title, year, ctx)
+        # A title that is only an id ("tvdb-121361") is not searched as text.
+        searchable = not id_title and not (exact and not manual)
+        found = await self._search(title, year, ctx) if searchable else []
         if not manual:
             pick = self._auto_pick(found)
             if pick is None:

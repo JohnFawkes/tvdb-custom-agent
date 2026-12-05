@@ -20,6 +20,7 @@ from urllib.parse import urlsplit
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
+from . import orders
 from .config import Features, Settings
 from .mdblist import MDBListClient
 from .plex import PlexClient, PlexError, agent_title, default_profile_names, register, resolve_profiles
@@ -100,7 +101,9 @@ class MultiUserState:
         offered: Features,
         plex_tv: PlexTV,
         plex_transport: Any = None,
+        agent: Any = None,  # service.Agent, for show search and per-user overrides
     ) -> None:
+        self.agent = agent
         self.settings = settings
         self.users = users
         self.keyring = keyring
@@ -289,8 +292,13 @@ def install(app: FastAPI, state: MultiUserState) -> None:
             "features": features_view(user),
             "mdblist": {"configured": bool(user.mdblist_key), "problem": problem},
             "canAddToPlex": bool(session.get("t")),
+            "overrides": state.users.override_list(user.id),
+            "orderNames": order_names(),
             "attribution": attribution(),
         }
+
+    def order_names() -> dict[str, str]:
+        return {orders.DEFAULT: "TheTVDB default"} | {o.slug: o.title for o in orders.ORDERS}
 
     def attribution() -> dict:
         return {"tmdb": state.offered.tmdb, "imdb": state.offered.imdb}
@@ -482,6 +490,91 @@ def install(app: FastAPI, state: MultiUserState) -> None:
         raise HTTPException(status_code=502, detail=f"Could not reach {server.name} from here: {reason}. "
                                                     "Add the URLs in Plex by hand instead.")
 
+    # ------------------------------------------------- per-show overrides
+    async def throttle(user: User) -> None:
+        """Show lookups use the server's TheTVDB key, so they count towards
+        the user's request limit like their Plex requests do."""
+        wait = state.limiter.delay(user.id)
+        if wait > MAX_QUEUE_WAIT:
+            raise HTTPException(status_code=429, detail="Too many requests; try again in a minute")
+        if wait > 0:
+            await asyncio.sleep(wait)
+
+    def user_ctx(user: User):
+        return state.agent.make_ctx(settings.root, None, None, None, features=user.features(state.offered),
+                                    user_overrides=user.overrides)
+
+    @app.get("/api/account/search", include_in_schema=False)
+    async def search_shows(request: Request, q: str = "", year: int | None = None):
+        user, _ = require_session(request)
+        q = q.strip()[:200]
+        if not q:
+            return {"results": []}
+        await throttle(user)
+        ctx = user_ctx(user)
+        found = await state.agent._search(q, year, ctx)
+        results = []
+        for hit in found[:15]:
+            md = state.agent._search_result_md(hit.row, hit.sid, hit.score, ctx)
+            results.append({"seriesId": hit.sid, "title": md.get("title"), "year": md.get("year"), "thumb": md.get("thumb")})
+        return {"results": results}
+
+    @app.get("/api/account/series/{series_id}", include_in_schema=False)
+    async def show_orders(request: Request, series_id: int):
+        """The orderings TheTVDB has for a show, with season and episode counts."""
+        user, _ = require_session(request)
+        await throttle(user)
+        ctx = user_ctx(user)
+        series = await state.agent.series(series_id, ctx)
+        names = orders.season_type_names(series)
+        rows = []
+        for slug in orders.series_available_orders(series):
+            seasons = state.agent.season_infos(series, slug, await state.agent.episodes(series, slug, ctx))
+            rows.append({
+                "slug": slug,
+                "name": names.get(slug) or order_names().get(slug, slug),
+                "seasons": len([s for s in seasons if s.number != 0]),
+                "episodes": sum(len(s.episodes) for s in seasons),
+            })
+        title, _ = state.agent._show_title(series, ctx)
+        return {
+            "seriesId": series_id,
+            "title": title,
+            "year": series.get("year"),
+            "defaultOrder": orders.series_default_order(series),
+            "orders": rows,
+            "override": user.overrides.get(series_id),
+        }
+
+    @app.put("/api/account/overrides/{series_id}", include_in_schema=False)
+    async def set_override(request: Request, series_id: int):
+        check_csrf(request)
+        user, _ = require_session(request)
+        payload = await _json(request)
+        order = orders.parse_order(payload.get("order"))
+        if order is None:
+            raise HTTPException(status_code=400, detail=f"unknown episode order '{payload.get('order')}'")
+        await throttle(user)
+        ctx = user_ctx(user)
+        series = await state.agent.series(series_id, ctx)
+        title, _ = state.agent._show_title(series, ctx)
+        if order != orders.DEFAULT and order not in orders.series_available_orders(series):
+            raise HTTPException(status_code=400, detail=f"TheTVDB has no {order_names().get(order, order)} for {title}")
+        try:
+            state.users.set_override(user.id, series_id, order, title)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        log.info("User %s set series %s to %s order", user.id, series_id, order)
+        return {"overrides": state.users.override_list(user.id)}
+
+    @app.delete("/api/account/overrides/{series_id}", include_in_schema=False)
+    async def delete_override(request: Request, series_id: int):
+        check_csrf(request)
+        user, _ = require_session(request)
+        if not state.users.delete_override(user.id, series_id):
+            raise HTTPException(status_code=404, detail="you have no override for that show")
+        return {"overrides": state.users.override_list(user.id)}
+
     @app.delete("/api/account", include_in_schema=False)
     async def delete_account(request: Request):
         check_csrf(request)
@@ -507,6 +600,7 @@ def admin_users_view(state: MultiUserState) -> list[dict]:
             "requests": requests,
             "disabled": u.disabled,
             "mdblistKey": bool(u.mdblist_key),
+            "overrides": len(u.overrides),
             "featuresOff": sorted(k for k, v in u.choices.items() if not v),
         })
     return rows

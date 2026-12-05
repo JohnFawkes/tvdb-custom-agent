@@ -9,6 +9,7 @@ Tokens are derived from the server secret, the user id and a per-user nonce,
 so the database alone cannot be used to rebuild anyone's URL; it stores only
 a hash of each token, for lookups. Rotating a URL changes the nonce.
 MDBList keys are stored encrypted with a key derived from the same secret.
+Each user can also keep their own per-show episode order overrides.
 """
 
 from __future__ import annotations
@@ -36,7 +37,8 @@ log = logging.getLogger(__name__)
 TOKEN_LENGTH = 32  # characters of base64url (192 bits)
 SECRET_FILE = "secret.key"
 DB_FILE = "users.db"
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+MAX_OVERRIDES = 2000  # per user
 
 
 def _derive(master: bytes, purpose: str) -> bytes:
@@ -115,7 +117,7 @@ class User:
     created_at: float
     last_seen: float | None
     requests: int
-    extra: dict[str, Any] = field(default_factory=dict)
+    overrides: dict[int, str] = field(default_factory=dict)  # TVDB series id -> episode order
 
     def features(self, offered: Features) -> Features:
         """What this user's requests get: the server's features minus the
@@ -148,24 +150,42 @@ class UserStore:
         if version >= SCHEMA_VERSION:
             return
         with self._lock:
-            self._db.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS users (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    plex_id INTEGER NOT NULL UNIQUE,
-                    username TEXT NOT NULL,
-                    nonce TEXT NOT NULL,
-                    token_hash TEXT NOT NULL UNIQUE,
-                    session_version INTEGER NOT NULL DEFAULT 1,
-                    mdblist_key TEXT,
-                    choices TEXT NOT NULL DEFAULT '{}',
-                    disabled INTEGER NOT NULL DEFAULT 0,
-                    created_at REAL NOT NULL,
-                    last_seen REAL,
-                    requests INTEGER NOT NULL DEFAULT 0
-                );
-                PRAGMA user_version = 1;
-                """
+            if version < 1:
+                self._create_v1()
+            if version < 2:
+                self._db.executescript(
+                    """
+                    CREATE TABLE IF NOT EXISTS overrides (
+                        user_id INTEGER NOT NULL,
+                        series_id INTEGER NOT NULL,
+                        episode_order TEXT NOT NULL,
+                        title TEXT,
+                        updated_at REAL NOT NULL,
+                        PRIMARY KEY (user_id, series_id)
+                    );
+                    PRAGMA user_version = 2;
+                    """
+                )
+
+    def _create_v1(self) -> None:
+        self._db.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                plex_id INTEGER NOT NULL UNIQUE,
+                username TEXT NOT NULL,
+                nonce TEXT NOT NULL,
+                token_hash TEXT NOT NULL UNIQUE,
+                session_version INTEGER NOT NULL DEFAULT 1,
+                mdblist_key TEXT,
+                choices TEXT NOT NULL DEFAULT '{}',
+                disabled INTEGER NOT NULL DEFAULT 0,
+                created_at REAL NOT NULL,
+                last_seen REAL,
+                requests INTEGER NOT NULL DEFAULT 0
+            );
+            PRAGMA user_version = 1;
+            """
             )
 
     def close(self) -> None:
@@ -173,9 +193,16 @@ class UserStore:
         self._db.close()
 
     # --------------------------------------------------------------- rows
-    def _user(self, row: sqlite3.Row | None) -> User | None:
+    def _user(self, row: sqlite3.Row | None, with_overrides: bool = True) -> User | None:
         if row is None:
             return None
+        overrides: dict[int, str] = {}
+        if with_overrides:
+            with self._lock:
+                found = self._db.execute(
+                    "SELECT series_id, episode_order FROM overrides WHERE user_id = ?", (row["id"],)
+                ).fetchall()
+            overrides = {r["series_id"]: r["episode_order"] for r in found}
         try:
             choices = json.loads(row["choices"] or "{}")
         except ValueError:
@@ -195,6 +222,7 @@ class UserStore:
             created_at=row["created_at"],
             last_seen=row["last_seen"],
             requests=row["requests"],
+            overrides=overrides,
         )
 
     def _one(self, sql: str, *args: Any) -> User | None:
@@ -270,7 +298,36 @@ class UserStore:
 
     def delete(self, user_id: int) -> bool:
         self._pending.pop(user_id, None)
+        self._write("DELETE FROM overrides WHERE user_id = ?", user_id)
         return self._write("DELETE FROM users WHERE id = ?", user_id) > 0
+
+    # ---------------------------------------------------------- overrides
+    def override_list(self, user_id: int) -> list[dict]:
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT series_id, episode_order, title, updated_at FROM overrides WHERE user_id = ? ORDER BY title, series_id",
+                (user_id,),
+            ).fetchall()
+        return [{"seriesId": r["series_id"], "order": r["episode_order"], "title": r["title"], "updatedAt": r["updated_at"]}
+                for r in rows]
+
+    def set_override(self, user_id: int, series_id: int, order: str, title: str | None) -> None:
+        with self._lock:
+            exists = self._db.execute(
+                "SELECT 1 FROM overrides WHERE user_id = ? AND series_id = ?", (user_id, series_id)
+            ).fetchone()
+            count = self._db.execute("SELECT COUNT(*) FROM overrides WHERE user_id = ?", (user_id,)).fetchone()[0]
+            if not exists and count >= MAX_OVERRIDES:
+                raise ValueError(f"you already have {MAX_OVERRIDES} overrides; remove some first")
+            self._db.execute(
+                "INSERT INTO overrides (user_id, series_id, episode_order, title, updated_at) VALUES (?, ?, ?, ?, ?) "
+                "ON CONFLICT (user_id, series_id) DO UPDATE SET episode_order = excluded.episode_order, "
+                "title = excluded.title, updated_at = excluded.updated_at",
+                (user_id, int(series_id), order, title, time.time()),
+            )
+
+    def delete_override(self, user_id: int, series_id: int) -> bool:
+        return self._write("DELETE FROM overrides WHERE user_id = ? AND series_id = ?", user_id, series_id) > 0
 
     # -------------------------------------------------------------- usage
     def seen(self, user_id: int) -> None:

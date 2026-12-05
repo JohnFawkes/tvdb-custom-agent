@@ -48,6 +48,10 @@
   a { color: var(--accent); }
   .banner { border-color: var(--warn); color: var(--warn); }
   #msg:empty { display: none; }
+  .results { list-style: none; padding: 0; margin: 10px 0 0; }
+  .results li { margin: 4px 0; }
+  .results a, a[data-open] { color: var(--accent); cursor: pointer; }
+  #orderMsg:empty { display: none; }
 </style>
 </head>
 <body>
@@ -109,6 +113,23 @@
       <h2>Features</h2>
       <p class="muted small">Turn off anything you don't want in your metadata. Changes apply the next time Plex refreshes an item.</p>
       <div id="features"></div>
+    </section>
+
+    <section>
+      <h2>Episode order per show</h2>
+      <p class="muted small">Choose the TheTVDB episode ordering for single shows. Your choice beats everything else, including the show's <em>Episode ordering</em> setting in Plex and the agent a library uses. After changing one, refresh that show's metadata in Plex.</p>
+      <div class="row">
+        <input id="q" placeholder="Show title or TheTVDB id" size="30">
+        <button id="search">Search</button>
+      </div>
+      <ul id="results" class="results"></ul>
+      <div id="seriesBox" hidden style="margin-top:12px">
+        <h2 id="seriesTitle" style="margin-bottom:4px"></h2>
+        <div class="scroll"><table id="orders"><thead><tr><th>Ordering</th><th>Seasons</th><th>Episodes</th><th></th></tr></thead><tbody></tbody></table></div>
+        <p id="orderMsg" class="small" style="margin-top:8px"></p>
+      </div>
+      <h2 style="margin-top:16px">Your overrides</h2>
+      <div class="scroll"><table id="overrides"><thead><tr><th>Show</th><th>Ordering</th><th></th></tr></thead><tbody></tbody></table></div>
     </section>
 
     <section>
@@ -200,10 +221,83 @@ function render(data) {
     : `<span class="muted">No key saved.</span>`;
   $("clearMdb").hidden = !m.configured;
 
+  renderOverrides(data.overrides);
   $("autoAdd").hidden = !data.canAddToPlex;
   $("reSignIn").hidden = data.canAddToPlex;
   if (data.canAddToPlex && !$("server").dataset.loaded) loadServers();
 }
+
+function orderName(slug) { return (account && account.orderNames[slug]) || slug; }
+
+function renderOverrides(list) {
+  account.overrides = list;
+  $("overrides").tBodies[0].innerHTML = list.map(o =>
+    `<tr><td><a data-open="${o.seriesId}">${esc(o.title || "TheTVDB " + o.seriesId)}</a> <span class="muted small">TheTVDB ${o.seriesId}</span></td>` +
+    `<td>${esc(orderName(o.order))}</td><td><button class="secondary" data-remove="${o.seriesId}">Remove</button></td></tr>`).join("")
+    || `<tr><td colspan="3" class="muted">None yet. Search for a show above.</td></tr>`;
+}
+
+let currentSeries = null;
+async function openSeries(id) {
+  const s = await api(`/api/account/series/${encodeURIComponent(id)}`);
+  currentSeries = s;
+  $("seriesBox").hidden = false;
+  $("orderMsg").textContent = "";
+  $("seriesTitle").textContent = `${s.title}${s.year ? ` (${s.year})` : ""}`;
+  const rows = [{slug: "default", name: `TheTVDB default (${orderName(s.defaultOrder)})`, seasons: "", episodes: ""}, ...s.orders];
+  $("orders").tBodies[0].innerHTML = rows.map(o => {
+    const chosen = s.override === o.slug;
+    const action = chosen ? `<span class="ok small">Your choice</span>`
+      : `<button class="secondary" data-order="${esc(o.slug)}">Use this</button>`;
+    return `<tr><td>${esc(o.name)}${o.slug === s.defaultOrder ? " <span class='muted small'>(TheTVDB default)</span>" : ""}</td>` +
+      `<td>${o.seasons}</td><td>${o.episodes}</td><td>${action}</td></tr>`;
+  }).join("");
+}
+
+$("search").onclick = async () => {
+  msg("");
+  const q = $("q").value.trim();
+  if (!q) return;
+  if (/^\d+$/.test(q)) { try { await openSeries(q); } catch (e) { msg(e.message); } return; }
+  $("search").disabled = true;
+  try {
+    const data = await api(`/api/account/search?q=${encodeURIComponent(q)}`);
+    $("results").innerHTML = data.results.map(r =>
+      `<li><a data-open="${r.seriesId}">${esc(r.title)}</a> <span class="muted small">${esc(r.year || "")} · TheTVDB ${r.seriesId}</span></li>`).join("")
+      || `<li class="muted">No shows found.</li>`;
+  } catch (e) { msg(e.message); }
+  finally { $("search").disabled = false; }
+};
+$("q").addEventListener("keydown", e => { if (e.key === "Enter") $("search").click(); });
+
+document.addEventListener("click", async (e) => {
+  const open = e.target.closest("[data-open]");
+  if (open) {
+    try { await openSeries(open.dataset.open); $("seriesBox").scrollIntoView({behavior: "smooth", block: "nearest"}); }
+    catch (err) { msg(err.message); }
+    return;
+  }
+  const pick = e.target.closest("[data-order]");
+  if (pick && currentSeries) {
+    try {
+      const res = await api(`/api/account/overrides/${currentSeries.seriesId}`, {method: "PUT", body: JSON.stringify({order: pick.dataset.order})});
+      renderOverrides(res.overrides);
+      await openSeries(currentSeries.seriesId);
+      $("orderMsg").className = "small ok";
+      $("orderMsg").textContent = "Saved. Refresh the show's metadata in Plex to apply it.";
+    } catch (err) { msg(err.message); }
+    return;
+  }
+  const remove = e.target.closest("[data-remove]");
+  if (remove) {
+    try {
+      const res = await api(`/api/account/overrides/${remove.dataset.remove}`, {method: "DELETE"});
+      renderOverrides(res.overrides);
+      if (currentSeries && String(currentSeries.seriesId) === remove.dataset.remove) await openSeries(currentSeries.seriesId);
+      msg("Override removed. Refresh the show's metadata in Plex to apply it.", true);
+    } catch (err) { msg(err.message); }
+  }
+});
 
 async function loadServers() {
   $("server").dataset.loaded = "1";

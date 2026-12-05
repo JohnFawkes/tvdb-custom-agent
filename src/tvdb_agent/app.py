@@ -120,7 +120,7 @@ def create_app(
         users_state = MultiUserState(
             settings, UserStore(settings.data_dir, keyring), keyring, mdblist, offered,
             PlexTV(keyring.plex_client_id, settings.title, transport=plextv_transport),
-            plex_transport=plex_transport,
+            plex_transport=plex_transport, agent=agent,
         )
 
     @asynccontextmanager
@@ -228,6 +228,7 @@ def create_app(
             episode_order=request.query_params.get("episodeOrder") or body.get("episodeOrder"),
             features=user.features(offered) if user is not None else offered,
             mdblist_key=user.mdblist_key if user is not None else None,
+            user_overrides=user.overrides if user is not None else None,
         )
 
     def container(ctx: Ctx, items: list[dict], *, offset: int = 0, total: int | None = None,

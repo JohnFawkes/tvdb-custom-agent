@@ -6,7 +6,7 @@ import asyncio
 
 import pytest
 
-from tvdb_agent import keys, matching, orders
+from tvdb_agent import keys, mapper, matching, orders
 from tvdb_agent.cache import TTLCache
 from tvdb_agent.config import ConfigError, build_settings
 from tvdb_agent.i18n import to_tvdb_language
@@ -67,6 +67,33 @@ def test_parse_tags_and_guids():
     assert (own.source, own.value, own.kind) == ("own", "series-42", "show")
     assert keys.parse_guid("themoviedb://99").source == "tmdb"
     assert keys.parse_guid("plex://show/abc") is None
+
+
+def test_parse_id_title():
+    def hint(text):
+        h = keys.parse_id_title(text)
+        return (h.source, h.value) if h else None
+
+    assert hint("tvdb-121361") == ("tvdb", "121361")
+    assert hint(" tvdbid=42 ") == ("tvdb", "42")
+    assert hint("imdb-tt0944947") == ("imdb", "tt0944947")
+    assert hint("tmdb-1399") == ("tmdb", "1399")
+    assert hint("TVDB://121361") == ("tvdb", "121361")
+    assert hint("themoviedb://1399") == ("tmdb", "1399")
+    assert hint("Show {tvdb-42}") is None
+    assert hint("tvdb-42 Show") is None
+    assert hint("Galaxy Patrol") is None
+    assert hint(None) is None
+
+
+def test_external_guids_keep_only_usable_ids():
+    rows = [
+        {"id": "tt123", "sourceName": "IMDB"},
+        {"id": "1399", "sourceName": "TheMovieDB.com"},
+        {"id": "tv/1399", "sourceName": "TheMovieDB.com"},
+        {"id": "nm1", "sourceName": "IMDB"},
+    ]
+    assert mapper.external_guids(rows) == [{"id": "imdb://tt123"}, {"id": "tmdb://1399"}]
 
 
 def test_matching_scores():
