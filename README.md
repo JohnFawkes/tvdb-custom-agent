@@ -501,6 +501,14 @@ python -m venv .venv
 The tests run the full HTTP stack against an in-process fake of the TVDB API
 (`tests/fake_tvdb.py`), so they need no API key or network.
 
+Dependency updates come from [Renovate](https://docs.renovatebot.com/), set up
+in `renovate.json`. Every Monday before 6am (UTC) it looks for new GitHub
+Actions and a new `python` base image. Minor, patch and digest updates merge
+on their own once CI passes; major updates and a newer Python in the image
+wait for a review. Renovate needs the [Renovate GitHub App](https://github.com/apps/renovate)
+installed on the repository. Python packages in `pyproject.toml` are minimum
+versions, so the image gets their newest releases whenever it is rebuilt.
+
 Layout:
 
 ```
