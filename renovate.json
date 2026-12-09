@@ -1,0 +1,35 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended",
+    "docker:pinDigests",
+    "helpers:pinGitHubActionDigests"
+  ],
+  "schedule": ["before 6am on monday"],
+  "labels": ["dependencies"],
+  "packageRules": [
+    {
+      "description": "Merge minor, patch and digest updates on their own once CI passes. Major updates wait for a review.",
+      "matchUpdateTypes": ["minor", "patch", "pin", "pinDigest", "digest"],
+      "automerge": true
+    },
+    {
+      "description": "One pull request for the GitHub Actions updates that aren't major.",
+      "matchManagers": ["github-actions"],
+      "matchUpdateTypes": ["minor", "patch", "pin", "pinDigest", "digest"],
+      "groupName": "GitHub Actions"
+    },
+    {
+      "description": "A new Python version in the Docker image needs a review: CI only tests the versions in tests.yml.",
+      "matchDatasources": ["docker"],
+      "matchPackageNames": ["python"],
+      "matchUpdateTypes": ["minor", "major"],
+      "automerge": false
+    },
+    {
+      "description": "Let new releases age a few days before Renovate opens a pull request, so a broken or compromised release has time to be pulled.",
+      "matchDatasources": ["github-tags", "github-releases", "pypi"],
+      "minimumReleaseAge": "3 days"
+    }
+  ]
+}
