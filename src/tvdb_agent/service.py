@@ -31,6 +31,14 @@ class NotFound(Exception):
 # is a near-exact match; weaker ones are still listed in Plex's Fix Match.
 LOOSE_MIN_SCORE = 80
 TMDB_SEARCH_LOOKUPS = 5  # TMDB results checked for a TVDB id
+# A hit this good from TVDB's year-filtered search needs no unfiltered search.
+STRONG_SCORE = 90
+# A show whose first-aired year is further than this from the year Plex sends is
+# listed in Fix Match but never matched automatically ("Tracker (2024)" is not the
+# 2001 "Tracker").
+MAX_YEAR_GAP = 2
+# How closely TVDB's names for the TVDB id TMDB gives must resemble TMDB's title.
+TMDB_TVDB_MIN_SIMILARITY = 0.6
 
 
 class SearchHit(NamedTuple):
@@ -38,6 +46,7 @@ class SearchHit(NamedTuple):
     score: int
     row: dict
     loose: bool = False  # found only by a shortened search
+    year: int | None = None  # the show's first-aired year
 
 
 def _add_hit(hits: dict[int, SearchHit], hit: SearchHit) -> None:
@@ -791,12 +800,28 @@ class Agent:
             if hint.source in ("imdb", "tmdb"):
                 for row in await self.tvdb.search_remote_id(hint.value):
                     if row.get("series") and row["series"].get("id"):
-                        return int(row["series"]["id"])
+                        sid = int(row["series"]["id"])
+                        # TVDB finds the id under any source, and TMDB ids are plain
+                        # numbers that other sites use too: check it is the TMDB id.
+                        if hint.source == "imdb" or await self._has_tmdb_id(sid, hint.value):
+                            return sid
+                        continue
                     if kind == "episode" and row.get("episode") and row["episode"].get("seriesId"):
                         return int(row["episode"]["seriesId"])
         except (TVDBError, TypeError, ValueError) as exc:
             log.debug("Could not resolve hint %s: %s", hint, exc)
         return None
+
+    async def _has_tmdb_id(self, series_id: int, tmdb_id: str) -> bool:
+        try:
+            series = await self.tvdb.series_extended(series_id)
+        except TVDBNotFound:
+            return False
+        for rid in series.get("remoteIds") or []:
+            source = str(rid.get("sourceName") or "").lower().replace(" ", "")
+            if ("themoviedb" in source or source == "tmdb") and str(rid.get("id")).strip() == tmdb_id:
+                return True
+        return False
 
     async def _search(self, title: str, year: int | None, ctx: Ctx) -> list[SearchHit]:
         """Search TVDB for a show title, best match first.
@@ -811,40 +836,66 @@ class Agent:
         hits: dict[int, SearchHit] = {}
         for hit in await self._search_tvdb(clean, clean, year):
             _add_hit(hits, hit)
-        if self._auto_pick(hits.values()) is None:
+        if self._auto_pick(hits.values(), year) is None:
             variants = matching.query_variants(clean)
             if variants:
                 log.info("No good TVDB match for %r; also searching %s", clean, ", ".join(repr(v) for v in variants))
             for query in variants:
                 for hit in await self._search_tvdb(query, clean, year, filter_year=False):
                     _add_hit(hits, hit._replace(loose=True))
-        if self._auto_pick(hits.values()) is None and self.tmdb is not None and ctx.features.tmdb:
-            for hit in await self._search_tmdb(clean, year):
+        if self._auto_pick(hits.values(), year) is None and self.tmdb is not None and ctx.features.tmdb:
+            for hit in await self._search_tmdb(clean, year, ctx):
                 _add_hit(hits, hit)
         return sorted(hits.values(), key=lambda h: -h.score)
 
     async def _search_tvdb(self, query: str, title: str, year: int | None, filter_year: bool = True) -> list[SearchHit]:
-        """TVDB search for ``query``; results are scored against ``title`` and ``year``."""
+        """TVDB search for ``query``; results are scored against ``title`` and ``year``.
+
+        With a year, TVDB's year-filtered search comes first. Unless it finds a
+        strong match, the unfiltered results are added too: TVDB's year filter
+        misses shows whose year it doesn't have yet."""
+        rows: list[dict] = []
+        if year and filter_year:
+            rows = await self._tvdb_search(query, year)
+            if any(h.score >= STRONG_SCORE for h in self._score_rows(rows, title, year)):
+                return self._score_rows(rows, title, year)
+        seen = {str(r.get("tvdb_id") or r.get("id")) for r in rows}
+        rows += [r for r in await self._tvdb_search(query) if str(r.get("tvdb_id") or r.get("id")) not in seen]
+        return self._score_rows(rows, title, year)
+
+    async def _tvdb_search(self, query: str, year: int | None = None) -> list[dict]:
+        """TVDB's search. A rejected query finds nothing; an outage or rate limit
+        raises, so a match fails (and Plex keeps what it had) rather than falling
+        back to a weaker search and matching the wrong show."""
         try:
-            results = await self.tvdb.search_series(query, year) if (year and filter_year) else []
-            if not results:
-                results = await self.tvdb.search_series(query)
-        except TVDBError as exc:
-            log.warning("TVDB search for %r failed: %s", query, exc)
+            return await self.tvdb.search_series(query, year)
+        except TVDBNotFound:
             return []
+        except TVDBError as exc:
+            if exc.status is not None and 400 <= exc.status < 500 and exc.status not in (401, 429):
+                log.warning("TVDB search for %r failed: %s", query, exc)
+                return []
+            raise
+
+    @staticmethod
+    def _score_rows(rows: list[dict], title: str, year: int | None) -> list[SearchHit]:
         hits: list[SearchHit] = []
-        for rank, row in enumerate(results):
+        for rank, row in enumerate(rows):
             try:
                 sid = int(row.get("tvdb_id") or str(row.get("id", "")).removeprefix("series-"))
             except ValueError:
                 continue
-            names = [row.get("name") or "", *(row.get("aliases") or []), *((row.get("translations") or {}).values())]
+            names = [row.get("name") or "", *((row.get("translations") or {}).values())]
+            aliases = [a for a in row.get("aliases") or [] if isinstance(a, str)]
             cand_year = matching.year_of(row.get("year")) or matching.year_of(row.get("first_air_time"))
-            hits.append(SearchHit(sid, matching.score(title, year, names, cand_year, rank), row))
+            sc = matching.score(title, year, names, cand_year, rank, aliases=aliases)
+            hits.append(SearchHit(sid, sc, row, year=cand_year))
         return hits
 
-    async def _search_tmdb(self, title: str, year: int | None) -> list[SearchHit]:
-        """TMDB title search, mapped to TVDB ids through TMDB's external ids."""
+    async def _search_tmdb(self, title: str, year: int | None, ctx: Ctx) -> list[SearchHit]:
+        """TMDB title search, mapped to TVDB ids through TMDB's external ids. TMDB's
+        TVDB ids are entered by hand and sometimes wrong, so one is only used when
+        TVDB's names for that show resemble TMDB's title."""
         assert self.tmdb is not None
         results = await self.tmdb.search_tv(title, year) if year else []
         if not results:
@@ -859,9 +910,13 @@ class Agent:
             tvdb_id = ((await self.tmdb.tv(row["id"])).get("external_ids") or {}).get("tvdb_id")
             if not tvdb_id:
                 continue
+            if not await self._tvdb_names_resemble(int(tvdb_id), names, ctx):
+                log.info("Ignoring TMDB match for %r: TMDB %s (%s) lists TVDB %s, whose titles don't match",
+                         title, row["id"], row.get("name"), tvdb_id)
+                continue
             log.info("TMDB match for %r: %s (TMDB %s, TVDB %s, score %s)", title, row.get("name"), row["id"], tvdb_id, sc)
             poster = row.get("poster_path")
-            hits.append(SearchHit(int(tvdb_id), sc, {
+            hits.append(SearchHit(int(tvdb_id), sc, year=matching.year_of(first_aired), row={
                 "name": row.get("name") or row.get("original_name"),
                 "year": matching.year_of(first_aired),
                 "first_air_time": first_aired,
@@ -870,9 +925,25 @@ class Agent:
             }))
         return hits
 
-    def _auto_pick(self, hits) -> SearchHit | None:
+    async def _tvdb_names_resemble(self, series_id: int, names: list[str], ctx: Ctx) -> bool:
+        try:
+            series = await self.series(series_id, ctx)
+        except NotFound:
+            return False
+        block = series.get("translations") or {}
+        tvdb_names = [
+            series.get("name") or "",
+            *(a.get("name") or "" for a in series.get("aliases") or [] if isinstance(a, dict)),
+            *(t.get("name") or "" for t in block.get("nameTranslations") or []),
+        ]
+        best = max((matching.title_similarity(n, tvdb_names) for n in names if n), default=0.0)
+        return best >= TMDB_TVDB_MIN_SIMILARITY
+
+    def _auto_pick(self, hits, year: int | None = None) -> SearchHit | None:
         """The best hit good enough to match without asking, if any."""
         for hit in sorted(hits, key=lambda h: -h.score):
+            if year and hit.year and abs(hit.year - year) > MAX_YEAR_GAP:
+                continue
             if hit.score >= self.settings.match_min_score and (not hit.loose or hit.score >= LOOSE_MIN_SCORE):
                 return hit
         return None
@@ -906,8 +977,10 @@ class Agent:
 
     async def _match_show(self, body: dict, ctx: Ctx, manual: bool, include_children: bool) -> list[dict]:
         title = str(body.get("title") or "")
-        year = _int(body.get("year"))
+        year = (_int(body.get("year")) or matching.split_year(keys.strip_tags(title))[1]
+                or matching.year_from_path(body.get("filename"), keys.strip_tags(title)))
         exact: list[int] = []
+        exact_from: dict[int, str] = {}
         guid_hint = keys.parse_guid(body.get("guid"))
         id_title = keys.parse_id_title(title)
         hints = [h for h in (guid_hint, id_title) if h] + keys.parse_tags(title) + keys.parse_tags(body.get("filename"))
@@ -915,12 +988,15 @@ class Agent:
             sid = await self._series_from_hint(hint, "show")
             if sid and sid not in exact:
                 exact.append(sid)
+                exact_from[sid] = f"{hint.source} id {hint.value}"
                 if not manual:
                     break
 
         if exact and not manual:
             try:
-                return [await self._scored_show(exact[0], 100, ctx, include_children)]
+                md = await self._scored_show(exact[0], 100, ctx, include_children)
+                log.info("Matched %r to TVDB %s by %s", title, exact[0], exact_from[exact[0]])
+                return [md]
             except NotFound:
                 exact = []
 
@@ -928,13 +1004,21 @@ class Agent:
         searchable = not id_title and not (exact and not manual)
         found = await self._search(title, year, ctx) if searchable else []
         if not manual:
-            pick = self._auto_pick(found)
+            pick = self._auto_pick(found, year)
             if pick is None:
+                if searchable:
+                    best = found[0] if found else None
+                    log.info("No match for %r (%s)%s", title, year or "no year",
+                             f"; best was TVDB {best.sid} {best.row.get('name')!r} ({best.year}), score {best.score}"
+                             if best else "")
                 return []
             try:
-                return [await self._scored_show(pick.sid, pick.score, ctx, include_children)]
+                md = await self._scored_show(pick.sid, pick.score, ctx, include_children)
             except NotFound:
                 return []
+            log.info("Matched %r (%s) to TVDB %s %r (%s), score %s", title, year or "no year",
+                     pick.sid, pick.row.get("name"), pick.year, pick.score)
+            return [md]
 
         results: list[dict] = []
         seen: set[int] = set()
@@ -973,7 +1057,8 @@ class Agent:
             if sid:
                 return sid
         title = str(body.get(title_field) or body.get("title") or "")
-        pick = self._auto_pick(await self._search(title, None, ctx))
+        year = matching.split_year(keys.strip_tags(title))[1] or matching.year_from_path(body.get("filename"), title)
+        pick = self._auto_pick(await self._search(title, year, ctx), year)
         return pick.sid if pick else None
 
     async def _match_season(self, body: dict, ctx: Ctx, include_children: bool) -> list[dict]:
