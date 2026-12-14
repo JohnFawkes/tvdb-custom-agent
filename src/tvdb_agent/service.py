@@ -47,6 +47,11 @@ class SearchHit(NamedTuple):
     row: dict
     loose: bool = False  # found only by a shortened search
     year: int | None = None  # the show's first-aired year
+    points: float = 0.0  # unrounded score, so ties in ``score`` still rank
+
+
+def _clamp(points: float) -> int:
+    return max(0, min(100, int(round(points))))
 
 
 def _add_hit(hits: dict[int, SearchHit], hit: SearchHit) -> None:
@@ -54,7 +59,7 @@ def _add_hit(hits: dict[int, SearchHit], hit: SearchHit) -> None:
     if old is None:
         hits[hit.sid] = hit
         return
-    best = hit if hit.score > old.score else old
+    best = hit if hit.points > old.points else old
     hits[hit.sid] = best._replace(loose=old.loose and hit.loose)
 
 
@@ -834,21 +839,23 @@ class Agent:
         if not clean:
             return []
         hits: dict[int, SearchHit] = {}
-        for hit in await self._search_tvdb(clean, clean, year):
+        for hit in await self._search_tvdb(clean, clean, year, ctx.langs):
             _add_hit(hits, hit)
         if self._auto_pick(hits.values(), year) is None:
             variants = matching.query_variants(clean)
             if variants:
                 log.info("No good TVDB match for %r; also searching %s", clean, ", ".join(repr(v) for v in variants))
             for query in variants:
-                for hit in await self._search_tvdb(query, clean, year, filter_year=False):
+                for hit in await self._search_tvdb(query, clean, year, ctx.langs, filter_year=False):
                     _add_hit(hits, hit._replace(loose=True))
         if self._auto_pick(hits.values(), year) is None and self.tmdb is not None and ctx.features.tmdb:
             for hit in await self._search_tmdb(clean, year, ctx):
                 _add_hit(hits, hit)
-        return sorted(hits.values(), key=lambda h: -h.score)
+        return sorted(hits.values(), key=lambda h: -h.points)
 
-    async def _search_tvdb(self, query: str, title: str, year: int | None, filter_year: bool = True) -> list[SearchHit]:
+    async def _search_tvdb(
+        self, query: str, title: str, year: int | None, langs: list[str], filter_year: bool = True
+    ) -> list[SearchHit]:
         """TVDB search for ``query``; results are scored against ``title`` and ``year``.
 
         With a year, TVDB's year-filtered search comes first. Unless it finds a
@@ -857,11 +864,12 @@ class Agent:
         rows: list[dict] = []
         if year and filter_year:
             rows = await self._tvdb_search(query, year)
-            if any(h.score >= STRONG_SCORE for h in self._score_rows(rows, title, year)):
-                return self._score_rows(rows, title, year)
+            hits = self._score_rows(rows, title, year, langs)
+            if any(h.score >= STRONG_SCORE for h in hits):
+                return hits
         seen = {str(r.get("tvdb_id") or r.get("id")) for r in rows}
         rows += [r for r in await self._tvdb_search(query) if str(r.get("tvdb_id") or r.get("id")) not in seen]
-        return self._score_rows(rows, title, year)
+        return self._score_rows(rows, title, year, langs)
 
     async def _tvdb_search(self, query: str, year: int | None = None) -> list[dict]:
         """TVDB's search. A rejected query finds nothing; an outage or rate limit
@@ -878,18 +886,22 @@ class Agent:
             raise
 
     @staticmethod
-    def _score_rows(rows: list[dict], title: str, year: int | None) -> list[SearchHit]:
+    def _score_rows(rows: list[dict], title: str, year: int | None, langs: list[str]) -> list[SearchHit]:
         hits: list[SearchHit] = []
         for rank, row in enumerate(rows):
             try:
                 sid = int(row.get("tvdb_id") or str(row.get("id", "")).removeprefix("series-"))
             except ValueError:
                 continue
-            names = [row.get("name") or "", *((row.get("translations") or {}).values())]
+            translations = {k: v for k, v in (row.get("translations") or {}).items() if isinstance(v, str)}
+            name = row.get("name") or ""
+            names = [name, *(translations[l] for l in langs if translations.get(l))]
+            others = [v for l, v in translations.items() if l not in langs]
             aliases = [a for a in row.get("aliases") or [] if isinstance(a, str)]
-            cand_year = matching.year_of(row.get("year")) or matching.year_of(row.get("first_air_time"))
-            sc = matching.score(title, year, names, cand_year, rank, aliases=aliases)
-            hits.append(SearchHit(sid, sc, row, year=cand_year))
+            cand_year = (matching.year_of(row.get("year")) or matching.year_of(row.get("first_air_time"))
+                         or matching.split_year(name)[1])
+            points = matching.score_points(title, year, names, cand_year, rank, aliases=aliases, others=others)
+            hits.append(SearchHit(sid, _clamp(points), row, year=cand_year, points=points))
         return hits
 
     async def _search_tmdb(self, title: str, year: int | None, ctx: Ctx) -> list[SearchHit]:
@@ -904,7 +916,8 @@ class Agent:
         for rank, row in enumerate(results[:TMDB_SEARCH_LOOKUPS]):
             names = [row.get("name") or "", row.get("original_name") or ""]
             first_aired = row.get("first_air_date") or None
-            sc = matching.score(title, year, names, matching.year_of(first_aired), rank)
+            points = matching.score_points(title, year, names, matching.year_of(first_aired), rank)
+            sc = _clamp(points)
             if sc < self.settings.match_min_score or not row.get("id"):
                 continue
             tvdb_id = ((await self.tmdb.tv(row["id"])).get("external_ids") or {}).get("tvdb_id")
@@ -916,7 +929,7 @@ class Agent:
                 continue
             log.info("TMDB match for %r: %s (TMDB %s, TVDB %s, score %s)", title, row.get("name"), row["id"], tvdb_id, sc)
             poster = row.get("poster_path")
-            hits.append(SearchHit(int(tvdb_id), sc, year=matching.year_of(first_aired), row={
+            hits.append(SearchHit(int(tvdb_id), sc, points=points, year=matching.year_of(first_aired), row={
                 "name": row.get("name") or row.get("original_name"),
                 "year": matching.year_of(first_aired),
                 "first_air_time": first_aired,
@@ -941,7 +954,7 @@ class Agent:
 
     def _auto_pick(self, hits, year: int | None = None) -> SearchHit | None:
         """The best hit good enough to match without asking, if any."""
-        for hit in sorted(hits, key=lambda h: -h.score):
+        for hit in sorted(hits, key=lambda h: -h.points):
             if year and hit.year and abs(hit.year - year) > MAX_YEAR_GAP:
                 continue
             if hit.score >= self.settings.match_min_score and (not hit.loose or hit.score >= LOOSE_MIN_SCORE):

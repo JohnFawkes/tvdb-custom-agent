@@ -356,3 +356,56 @@ def test_tvdb_outage_fails_the_match_instead_of_guessing(make_client, fake):
 
 def test_query_tvdb_rejects_finds_nothing(client):
     assert items(client.post(MATCH, json={"type": 2, "title": "Bad;Query", "year": 2024})) == []
+
+
+# -------------------------------------- ties between shows with the same name
+def _row(sid, name, year, **extra):
+    return {"id": f"series-{sid}", "tvdb_id": str(sid), "name": name, "year": str(year), "type": "series", **extra}
+
+
+def test_year_in_tvdbs_name_is_not_held_against_it(client, monkeypatch):
+    # From a user's report: TVDB names the 2016 series "Berserk (2016)", and lists
+    # it below a 2016 special that has "Berserk" only as an alias.
+    import fake_tvdb
+
+    monkeypatch.setitem(fake_tvdb.SEARCH_RESULTS, "berserk", [
+        _row(100, "Berserk: The Golden Age Arc", 2016),
+        _row(101, "Berserk: The Prototype", 2016),
+        _row(102, "Berserk Recap", 2016),
+        _row(307111, "Berserk (2016)", 2016),
+        _row(103, "Berserk Specials", 2016),
+        _row(104, "Berserk Shorts", 2016),
+        _row(105, "Berserk Picture Drama", 2016),
+        _row(307837, "Berserk in the pioneers' waters", 2016, aliases=["Berserk"]),
+    ])
+    monkeypatch.setitem(fake_tvdb.EXTRA_SERIES, 307111, fake_tvdb.series_like(307111, "Berserk (2016)", 2016))
+    assert one(client.post(MATCH, json={"type": 2, "title": "Berserk", "year": 2016}))["ratingKey"] == "series-307111"
+    found = items(client.post(MATCH, json={"type": 2, "title": "Berserk", "year": 2016, "manual": 1}))
+    assert [m["ratingKey"] for m in found[:2]] == ["series-307111", "series-307837"]
+    assert found[0]["score"] > found[1]["score"]
+
+
+def test_name_in_the_users_language_beats_one_in_another(client, monkeypatch):
+    # The MBS entry is "Prison School" only in another language; in English it is
+    # "Prison School (MBS)". It used to tie at 100 and win on TVDB's order.
+    import fake_tvdb
+
+    monkeypatch.setitem(fake_tvdb.SEARCH_RESULTS, "prison school", [
+        _row(300465, "監獄学園 プリズンスクール", 2015, translations={"eng": "Prison School (MBS)", "fra": "Prison School"}),
+        _row(293267, "監獄学園", 2015, translations={"eng": "Prison School", "jpn": "監獄学園"}),
+    ])
+    monkeypatch.setitem(fake_tvdb.EXTRA_SERIES, 293267, fake_tvdb.series_like(293267, "監獄学園", 2015, {"eng": "Prison School"}))
+    md = one(client.post(MATCH, json={"type": 2, "title": "Prison School", "year": 2015}))
+    assert md["ratingKey"] == "series-293267"
+
+
+def test_exact_title_beats_one_with_a_leading_article(client, monkeypatch):
+    import fake_tvdb
+
+    monkeypatch.setitem(fake_tvdb.SEARCH_RESULTS, "war of the worlds", [
+        _row(348204, "The War of the Worlds", 2019),
+        _row(370139, "War of the Worlds", 2019),
+    ])
+    monkeypatch.setitem(fake_tvdb.EXTRA_SERIES, 370139, fake_tvdb.series_like(370139, "War of the Worlds", 2019))
+    md = one(client.post(MATCH, json={"type": 2, "title": "War of the Worlds", "year": 2019}))
+    assert md["ratingKey"] == "series-370139"
