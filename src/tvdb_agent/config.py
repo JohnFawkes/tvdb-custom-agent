@@ -78,6 +78,8 @@ class MultiUser:
     rate_limit: int = 600  # provider requests per minute per user; 0 = no limit
     max_concurrent: int = 4  # provider requests handled at once per user
     session_days: int = 30
+    log_lines: int = 1000  # lines kept of each user's log; 0 = keep no per-user logs
+    log_days: int = 30  # days a user's log lines are kept
 
 
 def _bool(value: Any, default: bool) -> bool:
@@ -297,6 +299,8 @@ def build_settings(data: dict[str, Any], env: bool = True) -> Settings:
     s.multi_user.rate_limit = int(mu.get("rate_limit", s.multi_user.rate_limit) or 0)
     s.multi_user.max_concurrent = int(mu.get("max_concurrent") or s.multi_user.max_concurrent)
     s.multi_user.session_days = int(mu.get("session_days") or s.multi_user.session_days)
+    s.multi_user.log_lines = int(mu.get("log_lines", s.multi_user.log_lines) or 0)
+    s.multi_user.log_days = int(mu.get("log_days", s.multi_user.log_days) or 0)
 
     if env:
         s.tvdb_api_key = _env("TVDB_API_KEY") or s.tvdb_api_key
@@ -341,6 +345,10 @@ def build_settings(data: dict[str, Any], env: bool = True) -> Settings:
             s.multi_user.rate_limit = int(_env("MULTI_USER_RATE_LIMIT"))  # type: ignore[arg-type]
         if _env("MULTI_USER_MAX_CONCURRENT") is not None:
             s.multi_user.max_concurrent = int(_env("MULTI_USER_MAX_CONCURRENT"))  # type: ignore[arg-type]
+        if _env("MULTI_USER_LOG_LINES") is not None:
+            s.multi_user.log_lines = int(_env("MULTI_USER_LOG_LINES"))  # type: ignore[arg-type]
+        if _env("MULTI_USER_LOG_DAYS") is not None:
+            s.multi_user.log_days = int(_env("MULTI_USER_LOG_DAYS"))  # type: ignore[arg-type]
 
     # ---------------------------------------------------------- validate
     if s.multi_user.enabled:
@@ -349,6 +357,8 @@ def build_settings(data: dict[str, Any], env: bool = True) -> Settings:
         s.public_url = s.public_url.rstrip("/")
         if s.multi_user.max_concurrent < 1:
             raise ConfigError("multi_user.max_concurrent must be at least 1")
+        if s.multi_user.log_lines < 0 or s.multi_user.log_days < 1:
+            raise ConfigError("multi_user.log_lines can't be negative and multi_user.log_days must be at least 1")
     if not IDENTIFIER_RE.match(s.identifier):
         raise ConfigError(
             f"provider identifier '{s.identifier}' must start with '{IDENTIFIER_PREFIX}' "

@@ -10,6 +10,7 @@ from typing import Any
 import httpx
 
 from .cache import TTLCache
+from .userlog import server_line
 
 log = logging.getLogger(__name__)
 
@@ -97,7 +98,8 @@ class TVDBClient:
                 raise TVDBAuthError("TVDB login returned no token", resp.status_code)
             self._token = token
             self._token_time = time.monotonic()
-            log.info("Authenticated with TheTVDB")
+            with server_line():  # the server's news, even when a user's request logged in
+                log.info("Authenticated with TheTVDB")
             return token
 
     # --------------------------------------------------------------- request

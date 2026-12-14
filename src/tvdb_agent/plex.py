@@ -25,6 +25,7 @@ import httpx
 
 from . import orders
 from .config import Profile, Settings
+from .userlog import private_error
 
 log = logging.getLogger(__name__)
 
@@ -212,6 +213,6 @@ async def register(
                     reg.group = "unchanged"
         except PlexError as exc:
             reg.error = str(exc)
-            log.warning("Registering %s in Plex failed: %s", prof.identifier, exc)
+            log.warning("Registering %s in Plex failed: %s", prof.identifier, private_error(exc))
         results.append(reg)
     return results

@@ -353,21 +353,66 @@ multi_user:
 | `MULTI_USER_MAX_USERS` | `0` | Stop new sign-ups at this many users (`0` = no limit) |
 | `MULTI_USER_RATE_LIMIT` | `600` | Requests a minute per user. Requests over it wait their turn, up to 15 seconds, then get `429`. `0` turns the limit off |
 | `MULTI_USER_MAX_CONCURRENT` | `4` | Requests handled at once per user, so one big library refresh can't hold up everyone else |
+| `MULTI_USER_LOG_LINES` | `1000` | Lines kept of each user's log (see [Logs](#logs-in-multi-user-mode)). `0` keeps no per-user logs |
+| `MULTI_USER_LOG_DAYS` | `30` | Days a line stays in a user's log |
 
 What it stores, in `DATA_DIR/users.db`: each user's Plex account id and
 username, a hash of their URL secret, their feature choices, their MDBList key
 (encrypted), their per-show orderings (TVDB id, ordering and show title), and a
-request count with the time of the last request. Plex tokens
+request count with the time of the last request. Their logs are kept in
+`DATA_DIR/logs.db` (see below). Plex tokens
 are not stored: the token from sign-in is kept, encrypted, in the user's sign-in
 cookie only, for listing their servers and **Add to Plex**. **Add to Plex** only
-contacts public addresses, never private or local ones. The request log shows
-`[user 7]` instead of URL secrets. Matching still logs the show titles Plex asks
-for. Users can delete their account, which deletes their row and their
-orderings.
+contacts public addresses, never private or local ones. Logs show
+`[user 7]` instead of URL secrets. Users can delete their account, which deletes
+their row, their orderings and their log.
 
-The admin page (`/admin`) lists users and can disable or delete them. Per-show
+The admin page (`/admin`) lists users and can disable or delete them, and shows
+each user's log with their titles hidden. Per-show
 overrides and profiles from `config.yaml` apply to every user, except where a
 user has set their own ordering for a show.
+
+### Logs in multi-user mode
+
+What the agent logs while it works for someone goes to **that user's own log**
+instead of the container's output. That covers requests to their agent URL and
+what they do on the account page. The log holds:
+
+- which show each folder matched, with its score, and folders that didn't match;
+- requests the agent refused or couldn't answer (`404`, `429`, `500`…);
+- warnings and errors, such as a TheTVDB search that failed.
+
+Requests that went fine aren't kept, so a library refresh doesn't push out the
+lines that matter. Each user keeps their last `MULTI_USER_LOG_LINES` lines for up
+to `MULTI_USER_LOG_DAYS` days.
+
+- **Users** read their own log in full under **Your log** on the account page,
+  and can filter and copy it.
+- **You** open it from **Log** in the admin page's user list. You get the same
+  lines with the titles, show names and file names from that user's library
+  replaced by `<title>`, `<name>` and `<filename>`. Server addresses become
+  `<url>`. TVDB ids, years, scores, request paths and status codes are kept, which
+  is usually enough to see what went wrong:
+
+  ```text
+  Matched <title> (2016) to TVDB 307837 <name> (2016), score 92
+  No match for <title> (2019); best was TVDB 360893 <name> (2019), score 61
+  GET /library/metadata/series-465973 -> 404 (3 ms)
+  ```
+
+  When you need the titles, for example to work out a wrong match, ask the user
+  to copy their log from the account page.
+
+The container's output keeps the server's own lines (startup, sign-ins, new and
+deleted accounts, account page requests) plus every user's warnings and errors,
+redacted the same way and tagged `[user 7]`. With `LOG_LEVEL=DEBUG` it shows all
+of the users' lines, still redacted. `MULTI_USER_LOG_LINES=0` keeps no per-user
+logs: users' warnings and errors still reach the container's output, redacted,
+and nothing else of theirs is logged.
+
+Redaction keeps users' libraries out of your everyday view. It isn't a guarantee
+against the server's owner: `logs.db` holds the full lines, so users can read
+them.
 
 Before you open it to the public, read the terms of the data you serve:
 
@@ -481,7 +526,8 @@ first 20 items, as the Plex spec requires. `includeFields`, `excludeFields`,
   `Matched 'Tracker' (2024) to TVDB 428433 'Tracker' (2024), score 100` or
   `No match for 'Ludwig' (2024); best was TVDB … (1977), score 55`. If TheTVDB
   is down or rate-limiting, matching fails with an error instead of guessing,
-  and Plex keeps the match it had.
+  and Plex keeps the match it had. In multi-user mode these lines are in each
+  user's own log (**Your log** on the account page), not the container's output.
 - **No match, or Fix Match shows no results.** TheTVDB's search only finds
   titles that contain every word you search for, so a long English title worded
   differently from TheTVDB's finds nothing. The agent then searches each half
@@ -504,7 +550,8 @@ first 20 items, as the Plex spec requires. `includeFields`, `excludeFields`,
   shows have only one of the two scores. If the log says the MDBList request
   limit was reached, Rotten Tomatoes lookups pause and resume later.
 - **Seeing what Plex sends.** Set `LOG_LEVEL=DEBUG`. Every request is logged,
-  including match bodies.
+  including match bodies. In multi-user mode, users' titles and file names are
+  hidden in them.
 
 ## Development
 

@@ -36,6 +36,9 @@
   .form input { width: 100%; }
   .checks { display: flex; flex-wrap: wrap; gap: 6px 18px; }
   .checks label { display: flex; gap: 6px; align-items: center; }
+  .log { margin: 10px 0 0; max-height: 480px; overflow: auto; padding: 8px 10px; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; font: 12.5px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; word-break: break-word; }
+  .log .when { color: var(--muted); }
+  .log .lvl-WARNING, .log .lvl-ERROR, .log .lvl-CRITICAL { color: var(--warn); }
 </style>
 </head>
 <body>
@@ -53,8 +56,18 @@
 
   <section id="usersBox" hidden>
     <h2>Users</h2>
-    <p class="muted">Multi-user mode: people sign in at <a href="/account">/account</a> and get their own agent URL. Disabling a user stops their URL answering; deleting removes their settings and MDBList key.</p>
+    <p class="muted">Multi-user mode: people sign in at <a href="/account">/account</a> and get their own agent URL. Disabling a user stops their URL answering; deleting removes their settings, MDBList key and log. <em>Log</em> shows what the agent did for that user, with the titles and file names from their library hidden.</p>
     <div class="scroll"><table id="users"><thead><tr><th>User</th><th>Joined</th><th>Last request</th><th>Requests</th><th>MDBList key</th><th>Turned off</th><th></th></tr></thead><tbody></tbody></table></div>
+  </section>
+
+  <section id="userLogBox" hidden>
+    <div class="row" style="justify-content:space-between"><h2 id="userLogTitle" style="margin:0"></h2><button id="userLogClose" class="secondary">Close</button></div>
+    <p class="muted" style="margin:8px 0 0">Matches, folders that didn't match, refused and failed requests, and errors, with titles, names and file names from the user's library replaced by placeholders such as <code>&lt;title&gt;</code>. TVDB ids, years, scores and status codes are kept. The user sees the full lines on their account page and can copy them for you. <span id="userLogKept"></span></p>
+    <div class="row" style="margin-top:10px">
+      <input id="userLogFilter" placeholder="Filter, e.g. 404 or a TVDB id" size="28">
+      <button id="userLogRefresh" class="secondary">Refresh</button>
+    </div>
+    <div id="userLog" class="log"></div>
   </section>
 
   <section id="registerBox">
@@ -147,10 +160,40 @@ function renderUsers(users) {
   $("users").tBodies[0].innerHTML = users.map(u =>
     `<tr><td>${esc(u.username)}${u.disabled ? " <span class='warn'>(disabled)</span>" : ""}</td><td>${esc(when(u.createdAt))}</td>` +
     `<td>${esc(when(u.lastSeen))}</td><td>${u.requests}</td><td>${u.mdblistKey ? "yes" : ""}</td><td class="muted">${esc(u.featuresOff.join(", "))}</td>` +
-    `<td class="row"><button class="secondary" data-user="${u.id}" data-action="${u.disabled ? "enable" : "disable"}">${u.disabled ? "Enable" : "Disable"}</button>` +
+    `<td class="row"><button class="secondary" data-user="${u.id}" data-action="log">Log</button>` +
+    `<button class="secondary" data-user="${u.id}" data-action="${u.disabled ? "enable" : "disable"}">${u.disabled ? "Enable" : "Disable"}</button>` +
     `<button class="secondary" data-user="${u.id}" data-action="delete">Delete</button></td></tr>`).join("")
     || `<tr><td colspan="7" class="muted">Nobody has signed in yet.</td></tr>`;
 }
+
+let logUser = null, userLogLines = [];
+function logStamp(ts) {
+  const d = new Date(ts * 1000), pad = n => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+function renderUserLog() {
+  const f = $("userLogFilter").value.trim().toLowerCase();
+  const lines = f ? userLogLines.filter(l => `${logStamp(l.time)} ${l.level} ${l.text}`.toLowerCase().includes(f)) : userLogLines;
+  $("userLog").innerHTML = lines.length ? lines.map(l =>
+    `<div><span class="when">${esc(logStamp(l.time))}</span> <span class="lvl-${esc(l.level)}">${esc(l.level.padEnd(7))}</span> ${esc(l.text)}</div>`).join("")
+    : `<span class="muted">${userLogLines.length ? "No lines match the filter." : "Nothing logged for this user yet."}</span>`;
+  $("userLog").scrollTop = $("userLog").scrollHeight;
+}
+async function openUserLog(id) {
+  try {
+    const data = await api(`/admin/api/users/${id}/log`);
+    logUser = String(id);
+    userLogLines = data.lines;
+    $("userLogBox").hidden = false;
+    $("userLogTitle").textContent = `Log for ${data.user.username} (user ${data.user.id})`;
+    $("userLogKept").textContent = data.log.enabled ? `Each user's last ${data.log.lines} lines are kept, for up to ${data.log.days} days.`
+      : "Per-user logs are turned off (MULTI_USER_LOG_LINES=0).";
+    renderUserLog();
+  } catch (e) { msg(e.message); }
+}
+$("userLogRefresh").onclick = () => logUser && openUserLog(logUser);
+$("userLogClose").onclick = () => { $("userLogBox").hidden = true; logUser = null; };
+$("userLogFilter").addEventListener("input", renderUserLog);
 
 async function loadUsers() {
   if (!status || !status.multiUser) return;
@@ -210,13 +253,15 @@ document.addEventListener("click", async (e) => {
   const open = e.target.closest("[data-open]");
   if (open) { try { await openSeries(open.dataset.open); } catch (err) { msg(err.message); } }
   const userBtn = e.target.closest("[data-user]");
+  if (userBtn && userBtn.dataset.action === "log") { await openUserLog(userBtn.dataset.user); return; }
   if (userBtn) {
     const {user, action} = userBtn.dataset;
-    if (action === "delete" && !confirm("Delete this user? Their agent URL stops working.")) return;
+    if (action === "delete" && !confirm("Delete this user? Their agent URL stops working and their log is removed.")) return;
     try {
       const res = action === "delete" ? await api(`/admin/api/users/${user}`, {method: "DELETE"})
         : await api(`/admin/api/users/${user}/${action}`, {method: "POST"});
       renderUsers(res.users);
+      if (action === "delete" && logUser === user) $("userLogBox").hidden = true;
     } catch (err) { msg(err.message); }
   }
   const del = e.target.closest("[data-del]");

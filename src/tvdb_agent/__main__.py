@@ -24,11 +24,13 @@ def _serve(args: argparse.Namespace) -> int:
         settings.host = args.host
     if args.port:
         settings.port = args.port
-    logging.basicConfig(
-        level=getattr(logging, settings.log_level.upper(), logging.INFO),
-        format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
-    )
+    level = getattr(logging, settings.log_level.upper(), logging.INFO)
+    logging.basicConfig(level=level, format="%(asctime)s %(levelname)-7s %(name)s: %(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)
+    if settings.multi_user.enabled:
+        from .userlog import configure_console
+
+        configure_console(level)  # users' lines go to their own logs; the console gets them redacted
     app = create_app(settings)
     uvicorn.run(app, host=settings.host, port=settings.port, log_level="warning", proxy_headers=True)
     return 0

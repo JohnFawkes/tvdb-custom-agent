@@ -414,14 +414,19 @@ def test_request_log_never_shows_user_urls(mu, caplog):
     c, plextv, *_ = mu()
     path = user_path(sign_in(c, plextv))
     token = path.removeprefix("/u/")
-    with caplog.at_level(logging.INFO, logger="tvdb_agent"):
+    with caplog.at_level(logging.DEBUG, logger="tvdb_agent"):
         c.get(path + "/library/metadata/series-1000")
+        c.get(path + "/library/metadata/series-999999")
         c.get("/u/BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB/library/metadata/series-1000")
         c.get("/admin/api/status?token=admin-secret")
-    assert "[user 1] /library/metadata/series-1000" in caplog.text
+        c.get("/api/account/search", params={"q": "Galaxy Patrol"})
+    assert "GET /library/metadata/series-1000 -> 200" in caplog.text
     assert "/u/<unknown>/library/metadata/series-1000 -> 404" in caplog.text
     assert token not in caplog.text and "BBBBBBBB" not in caplog.text
     assert "admin-secret" not in caplog.text and "token=***" in caplog.text
+    assert "/api/account/search?q=<title> -> 200" in caplog.text  # what people search for stays private
+    lines = c.get("/admin/api/users/1/log", headers={"X-Admin-Token": "admin-secret"}).json()["lines"]
+    assert lines and not any(token in line["text"] for line in lines)
 
 
 def test_multi_user_settings():
@@ -430,13 +435,19 @@ def test_multi_user_settings():
     s = build_settings({"multi_user": True, "server": {"public_url": "https://agent.example/"}}, env=False)
     assert s.multi_user.enabled and s.public_url == "https://agent.example"
     os.environ.update({"MULTI_USER": "true", "PUBLIC_URL": "https://x.example",
-                       "MULTI_USER_ALLOWED_USERS": "Alice, bob@example.com", "MULTI_USER_RATE_LIMIT": "0"})
+                       "MULTI_USER_ALLOWED_USERS": "Alice, bob@example.com", "MULTI_USER_RATE_LIMIT": "0",
+                       "MULTI_USER_LOG_LINES": "0", "MULTI_USER_LOG_DAYS": "7"})
     try:
         s = build_settings({}, env=True)
     finally:
-        for k in ("MULTI_USER", "PUBLIC_URL", "MULTI_USER_ALLOWED_USERS", "MULTI_USER_RATE_LIMIT"):
+        for k in ("MULTI_USER", "PUBLIC_URL", "MULTI_USER_ALLOWED_USERS", "MULTI_USER_RATE_LIMIT",
+                  "MULTI_USER_LOG_LINES", "MULTI_USER_LOG_DAYS"):
             os.environ.pop(k)
     assert s.multi_user.allowed_users == ["alice", "bob@example.com"] and s.multi_user.rate_limit == 0
+    assert (s.multi_user.log_lines, s.multi_user.log_days) == (0, 7)
+    assert build_settings({"multi_user": True, "server": {"public_url": PUBLIC}}, env=False).multi_user.log_lines == 1000
+    with pytest.raises(ConfigError, match="log_days"):
+        build_settings({"multi_user": {"enabled": True, "log_days": 0}, "server": {"public_url": PUBLIC}}, env=False)
     assert not build_settings({}, env=False).multi_user.enabled
 
 
@@ -541,3 +552,96 @@ def test_user_store_upgrades_a_version_1_database(tmp_path):
     assert store.get(user.id).overrides == {1000: "dvd"}
     assert sqlite3.connect(tmp_path / "users.db").execute("PRAGMA user_version").fetchone()[0] == 2
     store.close()
+
+
+# ----------------------------------------------------------- per-user logs
+ADMIN = {"X-Admin-Token": "admin-secret"}
+
+
+def texts(lines: list[dict]) -> str:
+    return "\n".join(f"{line['level']} {line['text']}" for line in lines)
+
+
+def test_users_read_their_own_log_and_the_admin_a_redacted_copy(mu, monkeypatch):
+    import fake_tvdb
+
+    c, plextv, *_ = mu()
+    alice = user_path(sign_in(c, plextv))
+    row = next(r for r in fake_tvdb.SEARCH_RESULTS["galaxy patrol"] if r["tvdb_id"] == "1000")
+    monkeypatch.setitem(fake_tvdb.SEARCH_RESULTS, "my secret show", [dict(row, name="My Secret Show", translations={})])
+    match = alice + "/library/metadata/matches"
+    c.post(match, json={"type": 2, "title": "My Secret Show", "year": 2001,
+                        "filename": "/mnt/alice-private/My Secret Show (2001)/S01E01.mkv"})
+    c.post(match, json={"type": 2, "title": "Nothing Like It", "year": 1999})
+    assert c.get(alice + "/library/metadata/series-1000").status_code == 200
+    assert c.get(alice + "/library/metadata/series-999999").status_code == 404
+
+    own = c.get("/api/account/log").json()
+    assert own["log"] == {"enabled": True, "lines": 1000, "days": 30}
+    full = texts(own["lines"])
+    assert "Matched 'My Secret Show' (2001) to TVDB 1000 'My Secret Show' (2001), score" in full
+    assert "No match for 'Nothing Like It' (1999)" in full
+    assert "GET /library/metadata/series-999999 -> 404" in full
+    assert "series-1000 -> 200" not in full  # requests that went fine aren't kept
+    assert c.get("/api/account").json()["log"]["enabled"] is True
+
+    assert c.get("/admin/api/users/1/log").status_code == 401
+    seen = c.get("/admin/api/users/1/log", headers=ADMIN).json()
+    assert seen["user"] == {"id": 1, "username": "alice"}
+    redacted = texts(seen["lines"])
+    assert "Matched <title> (2001) to TVDB 1000 <name> (2001), score" in redacted
+    assert "No match for <title> (1999)" in redacted
+    assert "GET /library/metadata/series-999999 -> 404" in redacted
+    for private in ("Secret", "Nothing Like It", "alice-private"):
+        assert private not in redacted
+    assert len(seen["lines"]) == len(own["lines"])
+    assert c.get("/admin/api/users/9/log", headers=ADMIN).status_code == 404
+
+    sign_in(c, plextv, "bob")  # everyone sees only their own log
+    assert c.get("/api/account/log").json()["lines"] == []
+
+
+def test_account_page_actions_go_to_the_users_log(mu):
+    c, plextv, *_ = mu()
+    sign_in(c, plextv)
+    c.put("/api/account/overrides/1000", headers=CSRF, json={"order": "dvd"})
+    c.post("/api/account/rotate", headers=CSRF)
+    log = texts(c.get("/api/account/log").json()["lines"])
+    assert "Set TVDB 1000 to dvd order" in log and "Made a new agent URL" in log
+
+
+def test_refusals_are_logged_for_the_user(mu):
+    c, plextv, *_ = mu({"multi_user": {"rate_limit": 1}})
+    path = user_path(sign_in(c, plextv))
+    c.get(path + "/library/metadata/series-1000")
+    assert c.get(path + "/library/metadata/series-1000").status_code == 429
+    c.post("/admin/api/users/1/disable", headers=ADMIN)
+    assert c.get(path + "/library/metadata/series-1000").status_code == 403
+    log = texts(c.get("/admin/api/users/1/log", headers=ADMIN).json()["lines"])
+    assert "WARNING Over the request limit (1 a minute); refused GET /library/metadata/series-1000" in log
+    assert "GET /library/metadata/series-1000 -> 403: this account is disabled" in log
+
+
+def test_logs_go_with_the_account(mu):
+    c, plextv, *_ = mu()
+    alice = user_path(sign_in(c, plextv))
+    c.get(alice + "/library/metadata/series-999999")
+    logs = c.app.state.multi_user.logs
+    assert logs.lines(1)
+    c.delete("/api/account", headers=CSRF)
+    assert logs.lines(1) == []
+
+    bob = user_path(sign_in(c, plextv, "bob"))
+    c.get(bob + "/library/metadata/series-999999")
+    assert logs.lines(2)
+    c.delete("/admin/api/users/2", headers=ADMIN)
+    assert logs.lines(2) == []
+
+
+def test_per_user_logs_can_be_turned_off(mu, tmp_path):
+    c, plextv, *_ = mu({"multi_user": {"log_lines": 0}})
+    path = user_path(sign_in(c, plextv))
+    c.get(path + "/library/metadata/series-999999")
+    assert c.get("/api/account/log").json() == {"log": {"enabled": False, "lines": 0, "days": 30}, "lines": []}
+    assert c.get("/admin/api/users/1/log", headers=ADMIN).json()["lines"] == []
+    assert not (tmp_path / "logs.db").exists()
