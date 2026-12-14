@@ -52,6 +52,9 @@
   .results li { margin: 4px 0; }
   .results a, a[data-open] { color: var(--accent); cursor: pointer; }
   #orderMsg:empty { display: none; }
+  .log { margin: 10px 0 0; max-height: 420px; overflow: auto; padding: 8px 10px; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; font: 12.5px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; word-break: break-word; }
+  .log .when { color: var(--muted); }
+  .log .lvl-WARNING, .log .lvl-ERROR, .log .lvl-CRITICAL { color: var(--warn); }
 </style>
 </head>
 <body>
@@ -143,6 +146,20 @@
       </div>
     </section>
 
+    <section id="logBox" hidden>
+      <h2>Your log</h2>
+      <p class="muted small">What the agent did for your Plex server: which show each folder matched and its score, folders it couldn't match, and errors. Requests that went fine aren't listed. <span id="logKept"></span> Whoever runs this server sees these lines with your show titles and file names hidden; copy your log here if they ask for the details.</p>
+      <details id="logDetails">
+        <summary>Show my log</summary>
+        <div class="row" style="margin-top:10px">
+          <input id="logFilter" placeholder="Filter, e.g. a show title" size="28">
+          <button id="logRefresh" class="secondary">Refresh</button>
+          <button id="logCopy" class="secondary">Copy</button>
+        </div>
+        <div id="log" class="log"></div>
+      </details>
+    </section>
+
     <section>
       <h2>URL and account</h2>
       <p class="muted small">A new URL stops the old ones working; add the new one to Plex afterwards (<em>Add to Plex</em> updates the existing agents). Deleting your account removes everything this server stores about you.</p>
@@ -222,6 +239,9 @@ function render(data) {
   $("clearMdb").hidden = !m.configured;
 
   renderOverrides(data.overrides);
+  const lg = data.log || {};
+  $("logBox").hidden = !lg.enabled;
+  $("logKept").textContent = lg.enabled ? `It keeps your last ${lg.lines} lines, for up to ${lg.days} days.` : "";
   $("autoAdd").hidden = !data.canAddToPlex;
   $("reSignIn").hidden = data.canAddToPlex;
   if (data.canAddToPlex && !$("server").dataset.loaded) loadServers();
@@ -298,6 +318,38 @@ document.addEventListener("click", async (e) => {
     } catch (err) { msg(err.message); }
   }
 });
+
+// ------------------------------------------------------------------ log
+let logLines = [];
+function logStamp(ts) {
+  const d = new Date(ts * 1000), pad = n => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+function logText(l) { return `${logStamp(l.time)} ${l.level.padEnd(7)} ${l.text}`; }
+function shownLines() {
+  const f = $("logFilter").value.trim().toLowerCase();
+  return f ? logLines.filter(l => logText(l).toLowerCase().includes(f)) : logLines;
+}
+function renderLog() {
+  const box = $("log"), atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 30;
+  const lines = shownLines();
+  box.innerHTML = lines.length ? lines.map(l =>
+    `<div><span class="when">${esc(logStamp(l.time))}</span> <span class="lvl-${esc(l.level)}">${esc(l.level.padEnd(7))}</span> ${esc(l.text)}</div>`).join("")
+    : `<span class="muted">${logLines.length ? "No lines match the filter." : "Nothing logged yet. Lines appear once Plex asks the agent for something."}</span>`;
+  if (atBottom || !box.dataset.loaded) box.scrollTop = box.scrollHeight;
+  box.dataset.loaded = "1";
+}
+async function loadLog() {
+  try { logLines = (await api("/api/account/log")).lines; renderLog(); }
+  catch (e) { msg(e.message); }
+}
+$("logDetails").addEventListener("toggle", () => { if ($("logDetails").open) loadLog(); });
+$("logRefresh").onclick = loadLog;
+$("logFilter").addEventListener("input", renderLog);
+$("logCopy").onclick = async () => {
+  try { await navigator.clipboard.writeText(shownLines().map(logText).join("\n")); $("logCopy").textContent = "Copied"; setTimeout(() => $("logCopy").textContent = "Copy", 1500); }
+  catch (e) { msg("Couldn't copy; select the lines and copy them instead."); }
+};
 
 async function loadServers() {
   $("server").dataset.loaded = "1";

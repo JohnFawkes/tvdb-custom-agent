@@ -102,6 +102,8 @@ multi_user:
   # max_users: 0                       # 0 = no limit
   # rate_limit: 600                    # requests a minute per user; 0 = no limit
   # max_concurrent: 4                  # requests handled at once per user
+  # log_lines: 1000                    # lines kept of each user's log; 0 = no per-user logs
+  # log_days: 30                       # days a line stays in a user's log
 
 cache:
   ttl: 43200                       # seconds TVDB responses are cached (12 h)

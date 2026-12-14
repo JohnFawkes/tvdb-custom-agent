@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+import time
 
 import pytest
 
@@ -228,3 +230,93 @@ def test_query_variants():
     assert matching.query_variants("Kaguya Sama Love Is War") == ["Kaguya-Sama Love Is War", "Kaguya Sama Love", "Is War"]
     assert matching.query_variants("Galaxy Patrol") == []
     assert matching.query_variants("Oshi no Ko") == []  # short titles aren't split
+
+
+# ------------------------------------------------------------ per-user logs
+def _record(msg, *args, level=logging.INFO, name="tvdb_agent.test"):
+    return logging.LogRecord(name, level, __file__, 1, msg, args, None)
+
+
+def test_private_log_values_print_in_full_and_redact_to_placeholders():
+    from tvdb_agent.userlog import private, private_error, private_fields, private_query, render
+
+    rec = _record("Matched %r (%s) to TVDB %s %r, score %s", private("Dark Show"), 2016, 307111,
+                  private("Dark Show (2016)", "name"), 98)
+    assert render(rec) == "Matched 'Dark Show' (2016) to TVDB 307111 'Dark Show (2016)', score 98"
+    assert render(rec, redacted=True) == "Matched <title> (2016) to TVDB 307111 <name>, score 98"
+    assert str(private("x")) == "x" and f"{private('x')!r}" == "'x'"  # unchanged outside the per-user log
+
+    body = {"type": 2, "title": "Dark Show", "year": 2016, "filename": "/mnt/me/Dark Show/S01E01.mkv", "guid": None}
+    rec = _record("match request: %s", private_fields(body))
+    assert "Dark Show" in render(rec) and "/mnt/me" in render(rec)
+    assert render(rec, redacted=True) == ("match request: {'type': 2, 'title': <title>, 'year': 2016, "
+                                          "'filename': <filename>, 'guid': None}")
+
+    query = private_query("?includeChildren=1&title=Dark%20Show&X-Plex-Language=en")
+    assert str(query) == "?includeChildren=1&title=Dark%20Show&X-Plex-Language=en"
+    assert query.redacted() == "?includeChildren=1&title=<title>&X-Plex-Language=en"
+
+    err = private_error("could not reach Plex at https://1-2-3-4.abc.plex.direct:32400: ConnectTimeout")
+    assert err.redacted() == "could not reach Plex at <url>: ConnectTimeout"
+    assert render(_record("%s and %d%%", "a", 5), redacted=True) == "a and 5%"
+
+
+def test_console_keeps_users_routine_lines_out_and_redacts_the_rest():
+    from tvdb_agent.userlog import ConsoleFilter, bind, private, unbind
+
+    quiet, debug = ConsoleFilter(), ConsoleFilter(show_all=True)
+    server = _record("Authenticated with TheTVDB")
+    assert quiet.filter(server) and server.getMessage() == "Authenticated with TheTVDB"
+
+    token = bind(None, 7)
+    try:
+        assert not quiet.filter(_record("Matched %r", private("Dark Show")))
+        warning = _record("TVDB search for %r failed: %s", private("Dark Show"), "400", level=logging.WARNING)
+        assert quiet.filter(warning)
+        assert warning.getMessage() == "[user 7] TVDB search for <title> failed: 400"
+        assert quiet.filter(warning) and warning.getMessage().count("[user 7]") == 1  # a second handler
+        info = _record("Matched %r", private("100% Dark"))
+        assert debug.filter(info) and info.getMessage() == "[user 7] Matched <title>"
+    finally:
+        unbind(token)
+
+
+def test_user_log_store_keeps_the_newest_lines(tmp_path, monkeypatch):
+    from tvdb_agent import userlog
+
+    store = userlog.UserLogStore(tmp_path, max_lines=3, max_days=1)
+    for i in range(5):
+        store.add(1, "INFO", f"line {i}", f"redacted {i}")
+    store.add(2, "WARNING", "bob's", "bob's redacted")
+    assert [l["text"] for l in store.lines(1)] == ["line 2", "line 3", "line 4"]
+    assert [l["text"] for l in store.lines(1, redacted=True)] == ["redacted 2", "redacted 3", "redacted 4"]
+    assert store.lines(2) == [{"time": store.lines(2)[0]["time"], "level": "WARNING", "text": "bob's"}]
+
+    store.add(3, "INFO", "old", "old", when=time.time() - 2 * 86400)
+    assert store.lines(3) == []  # older than max_days
+    store.delete_user(1)
+    assert store.lines(1) == []
+    store.close()
+    reopened = userlog.UserLogStore(tmp_path, max_lines=3)
+    assert [l["text"] for l in reopened.lines(2)] == ["bob's"]
+    reopened.close()
+
+
+def test_user_log_handler_only_keeps_lines_of_a_bound_user(tmp_path):
+    from tvdb_agent import userlog
+
+    store = userlog.UserLogStore(tmp_path)
+    logger = logging.getLogger("tvdb_agent.test_userlog")
+    logger.info("before anyone")
+    token = userlog.bind(store, 5)
+    try:
+        logger.info("No match for %r", userlog.private("Dark Show"))
+        logger.debug("debug lines are not kept")
+        with userlog.server_line():
+            logger.info("the server's own line")
+    finally:
+        userlog.unbind(token)
+    logger.info("after")
+    assert [(l["level"], l["text"]) for l in store.lines(5)] == [("INFO", "No match for 'Dark Show'")]
+    assert [l["text"] for l in store.lines(5, redacted=True)] == ["No match for <title>"]
+    store.close()

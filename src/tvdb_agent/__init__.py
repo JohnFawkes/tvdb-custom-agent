@@ -3,4 +3,4 @@
 Not affiliated with, endorsed by, or supported by TheTVDB or Plex.
 """
 
-__version__ = "0.7.3"
+__version__ = "0.8.0"

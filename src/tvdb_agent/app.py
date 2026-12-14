@@ -26,6 +26,7 @@ from .mdblist import MDBListClient
 from .tmdb import TMDBClient
 from .service import Agent, BadRequest, Ctx, NotFound
 from .tvdb import TVDBAuthError, TVDBClient, TVDBError, TVDBNotFound
+from .userlog import private_fields, private_query, scrub_query
 
 log = logging.getLogger("tvdb_agent")
 
@@ -198,10 +199,19 @@ def create_app(
         started = time.perf_counter()
         response = await call_next(request)
         elapsed = (time.perf_counter() - started) * 1000
-        user = request.scope.get("tvdb_user")
+        status = response.status_code
         query = _SECRET_PARAM.sub(r"\1***", request.url.query)
-        log.info("%s %s%s%s -> %s (%.0f ms)", request.method, f"[user {user.id}] " if user else "", request.url.path,
-                 f"?{query}" if query else "", response.status_code, elapsed)
+        query = f"?{query}" if query else ""
+        if request.scope.get("tvdb_user") is not None:
+            # A user's request: kept in their log unless it went fine; errors
+            # from the agent's side reach the console too.
+            level = logging.DEBUG if status < 400 else logging.WARNING if status >= 500 else logging.INFO
+            log.log(level, "%s %s%s -> %s (%.0f ms)", request.method, request.url.path, private_query(query),
+                    status, elapsed)
+        else:
+            if multi:
+                query = scrub_query(query)  # account page searches
+            log.info("%s %s%s -> %s (%.0f ms)", request.method, request.url.path, query, status, elapsed)
         return response
 
     if users_state is not None:
@@ -316,7 +326,7 @@ def create_app(
         # Accept hints passed as query parameters too.
         for k, v in request.query_params.items():
             body.setdefault(k, v)
-        log.debug("match request: %s", body)
+        log.debug("match request: %s", private_fields(body))
         ctx = ctx_of(request, body)
         results = await agent.match(body, ctx)
         return container(ctx, results, custom=Customization.from_params(body, dict(request.query_params)))
@@ -515,7 +525,7 @@ def create_app(
         return {"ok": all(r.error is None for r in results), "results": [r.as_dict() for r in results]}
 
     if users_state is not None:
-        from .multiuser import admin_users_view
+        from .multiuser import admin_user_log, admin_users_view
 
         @app.get("/admin/api/users", include_in_schema=False)
         async def admin_users(request: Request):
@@ -537,8 +547,19 @@ def create_app(
             require_admin(request)
             if not users_state.users.delete(user_id):
                 raise HTTPException(status_code=404, detail="no such user")
+            users_state.forget(user_id)
             log.info("Admin deleted user %s", user_id)
             return {"users": admin_users_view(users_state)}
+
+        @app.get("/admin/api/users/{user_id}/log", include_in_schema=False)
+        async def admin_user_log_view(request: Request, user_id: int):
+            """A user's log with their titles and file names redacted."""
+            require_admin(request)
+            user = users_state.users.get(user_id)
+            if user is None:
+                raise HTTPException(status_code=404, detail="no such user")
+            return {"user": {"id": user.id, "username": user.username}, "log": users_state.log_info(),
+                    "lines": admin_user_log(users_state, user_id)}
 
     @app.post("/admin/api/cache/clear", include_in_schema=False)
     async def admin_clear_cache(request: Request, series_id: int | None = None):

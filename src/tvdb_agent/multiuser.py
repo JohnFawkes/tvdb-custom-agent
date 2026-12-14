@@ -20,11 +20,12 @@ from urllib.parse import urlsplit
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
-from . import orders
+from . import orders, userlog
 from .config import Features, Settings
 from .mdblist import MDBListClient
 from .plex import PlexClient, PlexError, agent_title, default_profile_names, register, resolve_profiles
 from .plextv import Pin, PlexTV, PlexTVError
+from .userlog import UserLogStore, private_error
 from .users import Keyring, User, UserStore
 
 log = logging.getLogger(__name__)
@@ -112,6 +113,8 @@ class MultiUserState:
         self.plex_tv = plex_tv
         self.plex_transport = plex_transport
         self.limiter = RateLimiter(settings.multi_user.rate_limit)
+        mu = settings.multi_user
+        self.logs = UserLogStore(settings.data_dir, mu.log_lines, mu.log_days) if mu.log_lines else None
         self._slots: dict[int, asyncio.Semaphore] = {}
         self.can_reach: Callable[[str], Awaitable[bool]] = is_public_url
 
@@ -124,8 +127,19 @@ class MultiUserState:
     def user_url(self, user: User) -> str:
         return f"{self.settings.public_url}/u/{user.token}"
 
+    def log_info(self) -> dict:
+        mu = self.settings.multi_user
+        return {"enabled": self.logs is not None, "lines": mu.log_lines, "days": mu.log_days}
+
+    def forget(self, user_id: int) -> None:
+        """Remove what is kept about a user besides the account row."""
+        if self.logs is not None:
+            self.logs.delete_user(user_id)
+
     async def aclose(self) -> None:
         self.users.close()
+        if self.logs is not None:
+            self.logs.close()
         await self.plex_tv.aclose()
 
 
@@ -140,7 +154,8 @@ class UserPathMiddleware:
     """Route ``/u/<token>/...`` to the provider API as that user.
 
     The token is removed from the path before anything else sees it, so it
-    never reaches the request log. Without a token, provider paths are not
+    never reaches the request log. What is logged while handling the request
+    goes to the user's own log. Without a token, provider paths are not
     served in multi-user mode."""
 
     def __init__(self, app, state: MultiUserState) -> None:
@@ -175,21 +190,28 @@ class UserPathMiddleware:
             await self._reply(scope, receive, send, 404,
                               f"Unknown agent URL. Copy yours from {self.state.settings.public_url}/account")
             return
+        token = userlog.bind(self.state.logs, user.id)
+        try:
+            await self._serve(scope, receive, send, user, method, rest, match.end())
+        finally:
+            userlog.unbind(token)
+
+    async def _serve(self, scope, receive, send, user: User, method: str, rest: str, prefix_len: int) -> None:
         if user.disabled:
-            log.info("%s [user %s] %s -> 403 (disabled)", method, user.id, rest)
+            log.info("%s %s -> 403: this account is disabled", method, rest)
             await self._reply(scope, receive, send, 403, "This account is disabled")
             return
         wait = self.state.limiter.delay(user.id)
         if wait > MAX_QUEUE_WAIT:
-            log.warning("User %s is over the request limit; refusing %s %s", user.id, method, rest)
+            log.warning("Over the request limit (%s a minute); refused %s %s",
+                        self.state.settings.multi_user.rate_limit, method, rest)
             await self._reply(scope, receive, send, 429, "Too many requests; slow down",
                               headers={"Retry-After": str(int(wait) + 1)})
             return
         if wait > 0:
             await asyncio.sleep(wait)
 
-        prefix_len = match.end()
-        raw = scope.get("raw_path") or path.encode()
+        raw = scope.get("raw_path") or scope["path"].encode()
         scope = dict(scope)
         scope["path"] = rest
         scope["raw_path"] = raw[prefix_len:] or b"/"
@@ -220,6 +242,9 @@ def install(app: FastAPI, state: MultiUserState) -> None:
         found = session_of(request)
         if found is None:
             raise HTTPException(status_code=401, detail="Sign in with Plex first")
+        # What this request logs goes to the user's log. Not unbound: every
+        # request runs in its own task, whose context ends with it.
+        userlog.bind(state.logs, found[0].id)
         return found
 
     def check_csrf(request: Request) -> None:
@@ -295,6 +320,7 @@ def install(app: FastAPI, state: MultiUserState) -> None:
             "overrides": state.users.override_list(user.id),
             "orderNames": order_names(),
             "attribution": attribution(),
+            "log": state.log_info(),
         }
 
     def order_names() -> dict[str, str]:
@@ -431,7 +457,7 @@ def install(app: FastAPI, state: MultiUserState) -> None:
         check_csrf(request)
         user, session = require_session(request)
         user = state.users.rotate_token(user.id) or user
-        log.info("User %s rotated their agent URL", user.id)
+        log.info("Made a new agent URL; the old one no longer works")
         return account_view(user, session)
 
     @app.get("/api/account/servers", include_in_schema=False)
@@ -479,7 +505,7 @@ def install(app: FastAPI, state: MultiUserState) -> None:
                 results = await register(client, settings, profiles, state.user_url(user),
                                          owned_prefix=f"{settings.public_url}/u/")
             except PlexError as exc:
-                log.info("User %s: Plex server connection failed: %s", user.id, exc)
+                log.info("Adding the agent to Plex: %s", private_error(exc))
                 continue
             finally:
                 await client.aclose()
@@ -564,7 +590,7 @@ def install(app: FastAPI, state: MultiUserState) -> None:
             state.users.set_override(user.id, series_id, order, title)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        log.info("User %s set series %s to %s order", user.id, series_id, order)
+        log.info("Set TVDB %s to %s order", series_id, order)
         return {"overrides": state.users.override_list(user.id)}
 
     @app.delete("/api/account/overrides/{series_id}", include_in_schema=False)
@@ -575,6 +601,13 @@ def install(app: FastAPI, state: MultiUserState) -> None:
             raise HTTPException(status_code=404, detail="you have no override for that show")
         return {"overrides": state.users.override_list(user.id)}
 
+    @app.get("/api/account/log", include_in_schema=False)
+    async def account_log(request: Request):
+        """The user's own log, in full."""
+        user, _ = require_session(request)
+        lines = state.logs.lines(user.id) if state.logs is not None else []
+        return {"log": state.log_info(), "lines": lines}
+
     @app.delete("/api/account", include_in_schema=False)
     async def delete_account(request: Request):
         check_csrf(request)
@@ -582,10 +615,17 @@ def install(app: FastAPI, state: MultiUserState) -> None:
         if state.mdblist is not None:
             state.mdblist.forget_key(user.mdblist_key)
         state.users.delete(user.id)
-        log.info("User %s deleted their account", user.id)
+        state.forget(user.id)
+        with userlog.server_line():
+            log.info("User %s deleted their account", user.id)
         response = JSONResponse({"signedIn": False})
         clear_cookies(response)
         return response
+
+
+def admin_user_log(state: MultiUserState, user_id: int) -> list[dict]:
+    """A user's log as the admin sees it: redacted."""
+    return state.logs.lines(user_id, redacted=True) if state.logs is not None else []
 
 
 def admin_users_view(state: MultiUserState) -> list[dict]:

@@ -16,6 +16,7 @@ from .mdblist import MDBListClient, RTScores
 from .tmdb import TMDBClient, tmdb_rating
 from .overrides import OverrideStore
 from .tvdb import TVDBClient, TVDBError, TVDBNotFound
+from .userlog import private
 
 log = logging.getLogger(__name__)
 
@@ -861,7 +862,8 @@ class Agent:
         if self._auto_pick(hits.values(), year) is None:
             variants = matching.query_variants(clean)
             if variants:
-                log.info("No good TVDB match for %r; also searching %s", clean, ", ".join(repr(v) for v in variants))
+                log.info("No good TVDB match for %r; also searching %s", private(clean),
+                         private(", ".join(repr(v) for v in variants), "shorter titles"))
             for query in variants:
                 for hit in await self._search_tvdb(query, clean, year, ctx.langs, filter_year=False):
                     _add_hit(hits, hit._replace(loose=True))
@@ -898,7 +900,7 @@ class Agent:
             return []
         except TVDBError as exc:
             if exc.status is not None and 400 <= exc.status < 500 and exc.status not in (401, 429):
-                log.warning("TVDB search for %r failed: %s", query, exc)
+                log.warning("TVDB search for %r failed: %s", private(query), private(exc, "error", f"TVDB answered {exc.status}"))
                 return []
             raise
 
@@ -941,10 +943,11 @@ class Agent:
             if not tvdb_id:
                 continue
             if not await self._tvdb_names_resemble(int(tvdb_id), names, ctx):
-                log.info("Ignoring TMDB match for %r: TMDB %s (%s) lists TVDB %s, whose titles don't match",
-                         title, row["id"], row.get("name"), tvdb_id)
+                log.info("Ignoring TMDB match for %r: TMDB %s %r lists TVDB %s, whose titles don't match",
+                         private(title), row["id"], private(row.get("name"), "name"), tvdb_id)
                 continue
-            log.info("TMDB match for %r: %s (TMDB %s, TVDB %s, score %s)", title, row.get("name"), row["id"], tvdb_id, sc)
+            log.info("TMDB match for %r: %r (TMDB %s, TVDB %s, score %s)", private(title), private(row.get("name"), "name"),
+                     row["id"], tvdb_id, sc)
             poster = row.get("poster_path")
             hits.append(SearchHit(int(tvdb_id), sc, points=points, year=matching.year_of(first_aired), row={
                 "name": row.get("name") or row.get("original_name"),
@@ -1033,7 +1036,7 @@ class Agent:
         if exact and not manual:
             try:
                 md = await self._scored_show(exact[0], 100, ctx, include_children)
-                log.info("Matched %r to TVDB %s by %s", title, exact[0], exact_from[exact[0]])
+                log.info("Matched %r to TVDB %s by %s", private(title), exact[0], exact_from[exact[0]])
                 return [md]
             except NotFound:
                 exact = []
@@ -1047,16 +1050,17 @@ class Agent:
                     md = await self._scored_show(pick.sid, pick.score, ctx, include_children)
                 except NotFound:
                     log.info("TVDB %s %r can't be loaded (TVDB answers 404); trying the next match",
-                             pick.sid, pick.row.get("name"))
+                             pick.sid, private(pick.row.get("name"), "name"))
                     continue
-                log.info("Matched %r (%s) to TVDB %s %r (%s), score %s", title, year or "no year",
-                         pick.sid, pick.row.get("name"), pick.year, pick.score)
+                log.info("Matched %r (%s) to TVDB %s %r (%s), score %s", private(title), year or "no year",
+                         pick.sid, private(pick.row.get("name"), "name"), pick.year, pick.score)
                 return [md]
-            if searchable:
-                best = found[0] if found else None
-                log.info("No match for %r (%s)%s", title, year or "no year",
-                         f"; best was TVDB {best.sid} {best.row.get('name')!r} ({best.year}), score {best.score}"
-                         if best else "")
+            if searchable and found:
+                best = found[0]
+                log.info("No match for %r (%s); best was TVDB %s %r (%s), score %s", private(title), year or "no year",
+                         best.sid, private(best.row.get("name"), "name"), best.year, best.score)
+            elif searchable:
+                log.info("No match for %r (%s)", private(title), year or "no year")
             return []
 
         results: list[dict] = []
