@@ -409,3 +409,35 @@ def test_exact_title_beats_one_with_a_leading_article(client, monkeypatch):
     monkeypatch.setitem(fake_tvdb.EXTRA_SERIES, 370139, fake_tvdb.series_like(370139, "War of the Worlds", 2019))
     md = one(client.post(MATCH, json={"type": 2, "title": "War of the Worlds", "year": 2019}))
     assert md["ratingKey"] == "series-370139"
+
+
+# ------------------------------------------- a search hit TVDB can't load (#13)
+def test_dead_best_hit_falls_through_to_the_next_one(client, fake, monkeypatch, caplog):
+    # TVDB's search still lists 465973, but /series/465973 answers 404.
+    import fake_tvdb
+
+    caplog.set_level("INFO", logger="tvdb_agent")
+    title = "Smoking Behind the Supermarket with You"
+    monkeypatch.setitem(fake_tvdb.SEARCH_RESULTS, title.lower(), [
+        _row(465973, title, 2026),
+        _row(483430, title, 2026),
+    ])
+    monkeypatch.setitem(fake_tvdb.EXTRA_SERIES, 483430, fake_tvdb.series_like(483430, title, 2026))
+    md = one(client.post(MATCH, json={"type": 2, "title": title, "year": 2026}))
+    assert md["ratingKey"] == "series-483430"
+    assert "TVDB 465973" in caplog.text and "can't be loaded" in caplog.text
+
+    # Fix Match no longer lists the dead entry, and the next match doesn't ask TVDB for it again.
+    found = items(client.post(MATCH, json={"type": 2, "title": title, "year": 2026, "manual": 1}))
+    assert [m["ratingKey"] for m in found] == ["series-483430"]
+    one(client.post(MATCH, json={"type": 2, "title": title, "year": 2026}))
+    assert fake.count("/series/465973") == 1
+
+
+def test_season_match_skips_a_dead_show(client, monkeypatch):
+    import fake_tvdb
+
+    rows = fake_tvdb.SEARCH_RESULTS["galaxy patrol"]
+    monkeypatch.setitem(fake_tvdb.SEARCH_RESULTS, "galaxy patrol", [_row(465973, "Galaxy Patrol", 2001), *rows])
+    md = one(client.post(MATCH, json={"type": 3, "parentTitle": "Galaxy Patrol", "index": 1}))
+    assert md["ratingKey"].startswith("season-1000-")

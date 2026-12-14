@@ -39,6 +39,11 @@ STRONG_SCORE = 90
 MAX_YEAR_GAP = 2
 # How closely TVDB's names for the TVDB id TMDB gives must resemble TMDB's title.
 TMDB_TVDB_MIN_SIMILARITY = 0.6
+# Good-enough hits tried, best first, when the best can't be loaded: TVDB's search
+# still lists some series that were merged or deleted.
+MAX_AUTO_TRIES = 3
+# How long a series TVDB answered 404 for is left out of searches.
+DEAD_SERIES_TTL = 6 * 3600.0
 
 
 class SearchHit(NamedTuple):
@@ -120,6 +125,7 @@ class Agent:
         self._countries_loaded = False
         self._static_retry_at = 0.0
         self._static_lock = asyncio.Lock()
+        self._dead_series: dict[int, float] = {}  # series id -> until (monotonic)
 
     # ------------------------------------------------------------ context
     def make_ctx(
@@ -186,7 +192,18 @@ class Agent:
         try:
             return await self.tvdb.series_extended(series_id, ctx.lang)
         except TVDBNotFound as exc:
+            self._dead_series[int(series_id)] = time.monotonic() + DEAD_SERIES_TTL
             raise NotFound(f"TVDB series {series_id} not found") from exc
+
+    def _is_dead(self, series_id: int) -> bool:
+        """TVDB recently answered 404 for this series (its search still lists it)."""
+        until = self._dead_series.get(series_id)
+        if until is None:
+            return False
+        if until < time.monotonic():
+            del self._dead_series[series_id]
+            return False
+        return True
 
     async def episodes(self, series: dict, order: str, ctx: Ctx) -> list[dict]:
         """Episodes of ``series`` in ``order`` with translated name/overview
@@ -952,14 +969,22 @@ class Agent:
         best = max((matching.title_similarity(n, tvdb_names) for n in names if n), default=0.0)
         return best >= TMDB_TVDB_MIN_SIMILARITY
 
-    def _auto_pick(self, hits, year: int | None = None) -> SearchHit | None:
-        """The best hit good enough to match without asking, if any."""
+    def _auto_picks(self, hits, year: int | None = None) -> list[SearchHit]:
+        """The hits good enough to match without asking, best first."""
+        picks = []
         for hit in sorted(hits, key=lambda h: -h.points):
             if year and hit.year and abs(hit.year - year) > MAX_YEAR_GAP:
                 continue
+            if self._is_dead(hit.sid):
+                continue
             if hit.score >= self.settings.match_min_score and (not hit.loose or hit.score >= LOOSE_MIN_SCORE):
-                return hit
-        return None
+                picks.append(hit)
+        return picks
+
+    def _auto_pick(self, hits, year: int | None = None) -> SearchHit | None:
+        """The best hit good enough to match without asking, if any."""
+        picks = self._auto_picks(hits, year)
+        return picks[0] if picks else None
 
     def _search_result_md(self, row: dict, sid: int, score: int, ctx: Ctx) -> dict:
         rk = keys.show_key(sid)
@@ -1017,21 +1042,22 @@ class Agent:
         searchable = not id_title and not (exact and not manual)
         found = await self._search(title, year, ctx) if searchable else []
         if not manual:
-            pick = self._auto_pick(found, year)
-            if pick is None:
-                if searchable:
-                    best = found[0] if found else None
-                    log.info("No match for %r (%s)%s", title, year or "no year",
-                             f"; best was TVDB {best.sid} {best.row.get('name')!r} ({best.year}), score {best.score}"
-                             if best else "")
-                return []
-            try:
-                md = await self._scored_show(pick.sid, pick.score, ctx, include_children)
-            except NotFound:
-                return []
-            log.info("Matched %r (%s) to TVDB %s %r (%s), score %s", title, year or "no year",
-                     pick.sid, pick.row.get("name"), pick.year, pick.score)
-            return [md]
+            for pick in self._auto_picks(found, year)[:MAX_AUTO_TRIES]:
+                try:
+                    md = await self._scored_show(pick.sid, pick.score, ctx, include_children)
+                except NotFound:
+                    log.info("TVDB %s %r can't be loaded (TVDB answers 404); trying the next match",
+                             pick.sid, pick.row.get("name"))
+                    continue
+                log.info("Matched %r (%s) to TVDB %s %r (%s), score %s", title, year or "no year",
+                         pick.sid, pick.row.get("name"), pick.year, pick.score)
+                return [md]
+            if searchable:
+                best = found[0] if found else None
+                log.info("No match for %r (%s)%s", title, year or "no year",
+                         f"; best was TVDB {best.sid} {best.row.get('name')!r} ({best.year}), score {best.score}"
+                         if best else "")
+            return []
 
         results: list[dict] = []
         seen: set[int] = set()
@@ -1042,7 +1068,7 @@ class Agent:
             except NotFound:
                 continue
         for hit in found:
-            if hit.sid in seen:
+            if hit.sid in seen or self._is_dead(hit.sid):
                 continue
             seen.add(hit.sid)
             results.append(self._search_result_md(hit.row, hit.sid, hit.score, ctx))
@@ -1071,8 +1097,13 @@ class Agent:
                 return sid
         title = str(body.get(title_field) or body.get("title") or "")
         year = matching.split_year(keys.strip_tags(title))[1] or matching.year_from_path(body.get("filename"), title)
-        pick = self._auto_pick(await self._search(title, year, ctx), year)
-        return pick.sid if pick else None
+        for pick in self._auto_picks(await self._search(title, year, ctx), year)[:MAX_AUTO_TRIES]:
+            try:
+                await self.series(pick.sid, ctx)
+            except NotFound:
+                continue
+            return pick.sid
+        return None
 
     async def _match_season(self, body: dict, ctx: Ctx, include_children: bool) -> list[dict]:
         sid = await self._series_for_child(body, ctx, "season")
