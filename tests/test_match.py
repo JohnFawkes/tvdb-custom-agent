@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pytest
 from conftest import items, one
 
 ROOT_ID = "tv.plex.agents.custom.tvdbcustomagent"
@@ -218,8 +219,9 @@ def test_weak_result_from_a_shortened_search_is_listed_but_not_matched(client, f
 class FakeTMDBSearch:
     """TMDB /search/tv and /tv/{id} with external ids."""
 
-    def __init__(self) -> None:
+    def __init__(self, tvdb_id: int = 4000) -> None:
         self.paths: list[str] = []
+        self.tvdb_id = tvdb_id
 
     @property
     def transport(self):
@@ -241,26 +243,116 @@ class FakeTMDBSearch:
                 {"id": 70002, "name": "Something Unrelated", "first_air_date": "1999-01-01"},
             ]})
         if request.url.path == "/3/tv/70001":
-            return httpx.Response(200, json={"id": 70001, "external_ids": {"tvdb_id": 1000, "imdb_id": "tt7000001"}})
+            return httpx.Response(200, json={"id": 70001, "external_ids": {"tvdb_id": self.tvdb_id}})
         return httpx.Response(404, json={"status_code": 34})
 
 
-def test_tmdb_title_search_finds_the_tvdb_id(make_client, fake):
+@pytest.fixture
+def legend_series(monkeypatch):
+    import fake_tvdb
+
+    monkeypatch.setitem(fake_tvdb.EXTRA_SERIES, 4000, fake_tvdb.series_like(
+        4000, "10-nen Roujou Shita Ore wa Densetsu ni Natteita", 2026,
+        {"eng": "I Became a Legend After My 10 Year-Long Last Stand"}))
+
+
+def test_tmdb_title_search_finds_the_tvdb_id(make_client, fake, legend_series):
     tmdb = FakeTMDBSearch()
     client = make_client({"tmdb": {"api_key": "eyJ-test-token"}}, {"tmdb_transport": tmdb.transport})
     md = one(client.post(MATCH, json={"type": 2, "title": LEGEND, "year": 2026}))
-    assert md["ratingKey"] == "series-1000"
+    assert md["ratingKey"] == "series-4000"
     assert md["score"] >= 90
     assert "/3/tv/70002" not in tmdb.paths  # weak TMDB results aren't looked up
 
     found = items(client.post(MATCH, json={"type": 2, "title": LEGEND, "year": 2026, "manual": 1}))
-    assert found[0]["ratingKey"] == "series-1000"
+    assert found[0]["ratingKey"] == "series-4000"
     assert found[0]["title"] == "I Became a Legend After My 10 Year-Long Last Stand"
     assert found[0]["thumb"] == "https://image.tmdb.org/t/p/w342/legend.jpg"
 
 
-def test_admin_search_uses_the_fallbacks(make_client, fake):
+def test_tmdb_tvdb_id_for_a_different_show_is_ignored(make_client, fake, caplog):
+    # TMDB's TVDB ids are entered by hand; this one points at Galaxy Patrol.
+    caplog.set_level("INFO", logger="tvdb_agent")
+    tmdb = FakeTMDBSearch(tvdb_id=1000)
+    client = make_client({"tmdb": {"api_key": "eyJ-test-token"}}, {"tmdb_transport": tmdb.transport})
+    assert items(client.post(MATCH, json={"type": 2, "title": LEGEND, "year": 2026})) == []
+    assert "whose titles don't match" in caplog.text
+
+
+def test_admin_search_uses_the_fallbacks(make_client, fake, legend_series):
     tmdb = FakeTMDBSearch()
     client = make_client({"tmdb": {"api_key": "eyJ-test-token"}}, {"tmdb_transport": tmdb.transport})
     results = client.get("/admin/api/search", params={"q": LEGEND}).json()["results"]
-    assert results[0]["seriesId"] == 1000
+    assert results[0]["seriesId"] == 4000
+
+
+# ------------------------------------------------- year, aliases and outages
+TRACKER_ROWS = [
+    {"id": "series-5100", "tvdb_id": "5100", "name": "Tracker", "year": "2001", "type": "series"},
+    {"id": "series-5300", "tvdb_id": "5300", "name": "Storm Tracker", "year": "2024", "type": "series"},
+    # TVDB's search index doesn't have this one's year yet, so its year filter misses it.
+    {"id": "series-5200", "tvdb_id": "5200", "name": "Tracker", "first_air_time": "2024-02-11", "type": "series"},
+]
+
+
+@pytest.fixture
+def trackers(monkeypatch):
+    import fake_tvdb
+
+    monkeypatch.setitem(fake_tvdb.SEARCH_RESULTS, "tracker", TRACKER_ROWS)
+    for sid, name, year in ((5100, "Tracker", 2001), (5200, "Tracker", 2024), (5300, "Storm Tracker", 2024)):
+        monkeypatch.setitem(fake_tvdb.EXTRA_SERIES, sid, fake_tvdb.series_like(sid, name, year))
+
+
+def test_year_beats_an_older_show_with_the_same_title(client, trackers, caplog):
+    caplog.set_level("INFO", logger="tvdb_agent")
+    md = one(client.post(MATCH, json={"type": 2, "title": "Tracker", "year": 2024}))
+    assert md["ratingKey"] == "series-5200"
+    assert "Matched 'Tracker' (2024) to TVDB 5200" in caplog.text
+
+
+def test_year_from_the_folder_name_when_plex_sends_none(client, trackers):
+    body = {"type": 2, "title": "Tracker", "filename": "TV/Tracker (2024)/Season 01/Tracker (2024) - S01E01.mkv"}
+    assert one(client.post(MATCH, json=body))["ratingKey"] == "series-5200"
+
+
+def test_show_from_another_era_is_listed_but_not_matched(client, monkeypatch, caplog):
+    import fake_tvdb
+
+    caplog.set_level("INFO", logger="tvdb_agent")
+    monkeypatch.setitem(fake_tvdb.SEARCH_RESULTS, "ludwig", [
+        {"id": "series-5400", "tvdb_id": "5400", "name": "Ludwig", "year": "1977", "type": "series"},
+    ])
+    assert items(client.post(MATCH, json={"type": 2, "title": "Ludwig", "year": 2024})) == []
+    assert "No match for 'Ludwig' (2024); best was TVDB 5400 'Ludwig' (1977)" in caplog.text
+    found = items(client.post(MATCH, json={"type": 2, "title": "Ludwig", "year": 2024, "manual": 1}))
+    assert [m["ratingKey"] for m in found] == ["series-5400"]
+
+
+def test_show_named_the_title_beats_one_only_also_known_as_it(client, monkeypatch):
+    import fake_tvdb
+
+    monkeypatch.setitem(fake_tvdb.SEARCH_RESULTS, "berserk", [
+        {"id": "series-5500", "tvdb_id": "5500", "name": "Berserk in the Pioneers' Waters", "year": "2016",
+         "type": "series", "aliases": ["Berserk"]},
+        {"id": "series-5600", "tvdb_id": "5600", "name": "Berserk", "year": "2016", "type": "series"},
+    ])
+    monkeypatch.setitem(fake_tvdb.EXTRA_SERIES, 5600, fake_tvdb.series_like(5600, "Berserk", 2016))
+    assert one(client.post(MATCH, json={"type": 2, "title": "Berserk", "year": 2016}))["ratingKey"] == "series-5600"
+
+
+def test_tmdb_guid_only_matches_a_show_with_that_tmdb_id(client):
+    # TVDB's remote id search also finds 70001 on Space Police, under another site.
+    md = one(client.post(MATCH, json={"type": 2, "title": "x", "guid": "tmdb://70001"}))
+    assert md["ratingKey"] == "series-1000"
+
+
+def test_tvdb_outage_fails_the_match_instead_of_guessing(make_client, fake):
+    tmdb = FakeTMDBSearch()
+    client = make_client({"tmdb": {"api_key": "eyJ-test-token"}}, {"tmdb_transport": tmdb.transport})
+    assert client.post(MATCH, json={"type": 2, "title": "Outage", "year": 2024}).status_code == 500
+    assert "/3/search/tv" not in tmdb.paths
+
+
+def test_query_tvdb_rejects_finds_nothing(client):
+    assert items(client.post(MATCH, json={"type": 2, "title": "Bad;Query", "year": 2024})) == []

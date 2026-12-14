@@ -189,6 +189,27 @@ SEARCH_RESULTS = {
 }
 
 
+# More /series/{id}/extended records; tests add to it with monkeypatch.setitem.
+EXTRA_SERIES: dict[int, dict] = {}
+
+
+def series_like(sid: int, name: str, year: int, translations: dict[str, str] | None = None,
+                aliases: list[str] | None = None, remote_ids: list[dict] | None = None) -> dict:
+    """A Galaxy Patrol-shaped series record with another id, name and year."""
+    return GALAXY_PATROL | {
+        "id": sid,
+        "name": name,
+        "year": str(year),
+        "firstAired": f"{year}-01-10",
+        "aliases": [{"language": "eng", "name": a} for a in aliases or []],
+        "translations": {
+            "nameTranslations": [{"language": l, "name": n} for l, n in (translations or {}).items()],
+            "overviewTranslations": [],
+        },
+        "remoteIds": remote_ids or [],
+    }
+
+
 class FakeTVDB:
     def __init__(self) -> None:
         self.calls: list[str] = []
@@ -236,7 +257,7 @@ class FakeTVDB:
         m = re.fullmatch(r"/series/(\d+)/extended", path)
         if m:
             sid = int(m.group(1))
-            rec = {1000: GALAXY_PATROL, 3000: SPACE_POLICE}.get(sid)
+            rec = {1000: GALAXY_PATROL, 3000: SPACE_POLICE, **EXTRA_SERIES}.get(sid)
             return self.ok(rec) if rec else httpx.Response(404, json={"status": "failure"})
         m = re.fullmatch(r"/series/(\d+)/episodes/([a-z]+)(?:/([a-z]+))?", path)
         if m:
@@ -279,6 +300,10 @@ class FakeTVDB:
             return httpx.Response(404, json={"status": "failure"})
         if path == "/search":
             q = query.get("query", "").lower()
+            if q == "outage":
+                return httpx.Response(503, headers={"Retry-After": "0"}, json={"status": "failure"})
+            if q == "bad;query":
+                return httpx.Response(400, json={"status": "failure", "message": "invalid query"})
             rows = SEARCH_RESULTS.get(q, [])
             if query.get("year"):
                 rows = [r for r in rows if r.get("year") == query["year"]]
@@ -288,6 +313,9 @@ class FakeTVDB:
             rid = m.group(1)
             if rid == "tt7000001":
                 return self.ok([{"series": {"id": 1000, "name": "Galaxy Patrol"}}])
+            if rid == "70001":  # also another site's id for Space Police
+                return self.ok([{"series": {"id": 3000, "name": "Uchuu Keisatsu"}},
+                                {"series": {"id": 1000, "name": "Galaxy Patrol"}}])
             if rid == "tt809003":
                 return self.ok([{"episode": {"id": 9003, "seriesId": 1000}}])
             return self.ok([])

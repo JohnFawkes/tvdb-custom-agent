@@ -45,9 +45,12 @@ alternate DVD and alternate 2. You can choose the ordering **per library and per
     orderings TheTVDB has for it. You can also set overrides in the agent.
 - Matching: by title and year, `{tvdb-12345}` / `{imdb-tt…}` / `{tmdb-…}` tags in
   folder names, TVDB/IMDb/TMDB GUIDs, season and episode numbers, or air date.
-  When TheTVDB's search finds nothing for a title, the agent tries shorter
-  searches and, with `TMDB_API_KEY` set, TMDB's title search (TMDB records the
-  TheTVDB id of most shows).
+  The year comes from Plex or, failing that, the folder name (`Tracker (2024)`),
+  and a show that first aired more than two years away from it is never matched
+  automatically. When TheTVDB's search finds nothing for a title, the agent tries
+  shorter searches and, with `TMDB_API_KEY` set, TMDB's title search (TMDB
+  records the TheTVDB id of most shows; the agent checks that TheTVDB's names
+  for that id match).
 - A small admin web page (`/admin`) for searching shows, seeing which orderings
   each one has, and setting per-show overrides.
 - Optional [multi-user mode](#hosting-it-for-others-multi-user-mode): host one
@@ -171,6 +174,19 @@ and name of agents that already exist.
 
 Then, in Plex, open a TV library's **Edit Library > Advanced > Agent**, pick the
 ordering the library should use, save, and run **Refresh All Metadata**.
+
+Good to know before you switch a library:
+
+- **The agent has to be the library's agent.** Fix Match in a library that uses
+  Plex's own agent can list this agent's results, and Plex accepts the match,
+  but it never fetches metadata from the agent for that show.
+- **Plex removes the shows from their collections** when a library switches
+  agents, and on every Fix Match. Re-add them afterwards (Kometa can do this
+  once it supports custom agents; see [Kometa and TitleCardMaker](#kometa-and-titlecardmaker)).
+- **Watch history is kept.**
+- **Large libraries:** if some shows still say "Updating Metadata" after a long
+  time, or many episodes have no title, restart Plex and run **Refresh All
+  Metadata** again. Plex's metadata queue can stall during a big switch.
 
 These steps were tested against Plex Media Server 1.43.5.
 
@@ -458,8 +474,14 @@ first 20 items, as the Plex spec requires. `includeFields`, `excludeFields`,
 - **All requests return 500 "TVDB authentication failed".** Check `TVDB_API_KEY`
   and, for user-supported keys, `TVDB_PIN`.
 - **Wrong match.** Use **Fix Match** in Plex (it sends `manual=1` and shows
-  ranked results), or add `{tvdb-<id>}` to the show's folder name, for example
-  `Galaxy Patrol (2001) {tvdb-12345}`.
+  ranked results) and type `tvdb-<id>`, or add `{tvdb-<id>}` to the show's
+  folder name, for example `Galaxy Patrol (2001) {tvdb-12345}`. A Fix Match
+  sticks; Plex doesn't re-match it on later refreshes. The log says why each
+  show matched, for example
+  `Matched 'Tracker' (2024) to TVDB 428433 'Tracker' (2024), score 100` or
+  `No match for 'Ludwig' (2024); best was TVDB … (1977), score 55`. If TheTVDB
+  is down or rate-limiting, matching fails with an error instead of guessing,
+  and Plex keeps the match it had.
 - **No match, or Fix Match shows no results.** TheTVDB's search only finds
   titles that contain every word you search for, so a long English title worded
   differently from TheTVDB's finds nothing. The agent then searches each half

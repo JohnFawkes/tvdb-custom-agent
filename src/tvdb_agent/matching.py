@@ -13,6 +13,13 @@ _SPACES = re.compile(r"\s+")
 _LEADING_ARTICLE = re.compile(r"^(the|a|an)\s+")
 # Japanese honorifics, which titles write with a hyphen ("Hanaori-san") and folder names often without.
 _HONORIFIC = re.compile(r"\b(\w+) (san|kun|chan|sama|senpai|sensei|dono)\b", re.IGNORECASE)
+# "Tracker (2024)" at the start of a folder or file name.
+_LEADING_YEAR = re.compile(r"^(.*?)\s*[(\[]\s*((?:19|20)\d{2})\s*[)\]]")
+_PATH_SEP = re.compile(r"[\\/]")
+
+# An alias is weaker evidence than a show's own name or translated name, so a show
+# that is only *also known as* the title loses a tie to the show of that name.
+ALIAS_WEIGHT = 0.95
 
 
 def split_year(title: str) -> tuple[str, int | None]:
@@ -21,6 +28,19 @@ def split_year(title: str) -> tuple[str, int | None]:
     if not m:
         return title.strip(), None
     return title[: m.start()].strip(), int(m.group(1))
+
+
+def year_from_path(path: str | None, title: str) -> int | None:
+    """The year in a folder or file name that starts with ``title``:
+    ``"TV/Tracker (2024)/Season 01/…"`` -> 2024 for "Tracker"."""
+    want = normalize(split_year(title)[0])
+    if not path or not want:
+        return None
+    for part in _PATH_SEP.split(path):
+        m = _LEADING_YEAR.match(part)
+        if m and normalize(m.group(1)) == want:
+            return int(m.group(2))
+    return None
 
 
 def normalize(title: str | None) -> str:
@@ -82,9 +102,17 @@ def query_variants(title: str) -> list[str]:
     return variants
 
 
-def score(query: str, year: int | None, candidates: Iterable[str], cand_year: int | None, rank: int = 0) -> int:
-    """Return a 0..100 confidence score."""
-    sim = title_similarity(query, candidates)
+def score(
+    query: str,
+    year: int | None,
+    candidates: Iterable[str],
+    cand_year: int | None,
+    rank: int = 0,
+    aliases: Iterable[str] = (),
+) -> int:
+    """Return a 0..100 confidence score. ``candidates`` are the show's own and
+    translated names; ``aliases`` count slightly less."""
+    sim = max(title_similarity(query, candidates), ALIAS_WEIGHT * title_similarity(query, aliases))
     points = sim * 85.0
     if year and cand_year:
         diff = abs(year - cand_year)

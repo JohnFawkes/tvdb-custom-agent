@@ -96,6 +96,20 @@ def test_external_guids_keep_only_usable_ids():
     assert mapper.external_guids(rows) == [{"id": "imdb://tt123"}, {"id": "tmdb://1399"}]
 
 
+def test_year_from_path():
+    path = "TV/Tracker (2024)/Season 01/Tracker (2024) - S01E01.mkv"
+    assert matching.year_from_path(path, "Tracker") == 2024
+    assert matching.year_from_path("Anime\\Berserk [2016]\\e1.mkv", "Berserk") == 2016
+    assert matching.year_from_path("TV/Trackers (2020)/e1.mkv", "Tracker") is None
+    assert matching.year_from_path("TV/Tracker/e1.mkv", "Tracker") is None
+    assert matching.year_from_path(None, "Tracker") is None
+
+
+def test_alias_counts_a_little_less_than_a_name():
+    assert matching.score("Berserk", 2016, ["Berserk"], 2016) == 100
+    assert matching.score("Berserk", 2016, ["Berserk in the Pioneers' Waters"], 2016, aliases=["Berserk"]) == 96
+
+
 def test_matching_scores():
     assert matching.normalize("The Office (US)") == "office us"
     assert matching.normalize("Amélie & Co.") == "amelie and co"
