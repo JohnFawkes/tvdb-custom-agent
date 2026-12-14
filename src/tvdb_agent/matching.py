@@ -17,9 +17,14 @@ _HONORIFIC = re.compile(r"\b(\w+) (san|kun|chan|sama|senpai|sensei|dono)\b", re.
 _LEADING_YEAR = re.compile(r"^(.*?)\s*[(\[]\s*((?:19|20)\d{2})\s*[)\]]")
 _PATH_SEP = re.compile(r"[\\/]")
 
-# An alias is weaker evidence than a show's own name or translated name, so a show
-# that is only *also known as* the title loses a tie to the show of that name.
+# How much a match counts, by where the matching name comes from. A show's own name
+# or its name in the user's languages counts fully; its name in another language a
+# little less; an alias (a name it is only *also known as*) less again. So of two
+# shows that both match, the one actually called that wins.
+OTHER_LANGUAGE_WEIGHT = 0.97
 ALIAS_WEIGHT = 0.95
+# "The War of the Worlds" still matches "War of the Worlds", just below an exact match.
+ARTICLE_MATCH = 0.99
 
 
 def split_year(title: str) -> tuple[str, int | None]:
@@ -43,7 +48,7 @@ def year_from_path(path: str | None, title: str) -> int | None:
     return None
 
 
-def normalize(title: str | None) -> str:
+def normalize(title: str | None, keep_article: bool = False) -> str:
     if not title:
         return ""
     text = unicodedata.normalize("NFKD", title)
@@ -51,22 +56,32 @@ def normalize(title: str | None) -> str:
     text = text.lower().replace("&", " and ")
     text = _NON_WORD.sub(" ", text)
     text = _SPACES.sub(" ", text).strip()
-    text = _LEADING_ARTICLE.sub("", text)
+    if not keep_article:
+        text = _LEADING_ARTICLE.sub("", text)
     return text
 
 
 def title_similarity(query: str, candidates: Iterable[str]) -> float:
-    """Best similarity (0..1) between ``query`` and any candidate title."""
-    q = normalize(query)
+    """Best similarity (0..1) between ``query`` and any candidate title.
+
+    A year at the end of either title is ignored: TheTVDB names remakes like
+    "Berserk (2016)", and the year is scored separately."""
+    query = split_year(query)[0]
+    q_full = normalize(query, keep_article=True)
+    q = _LEADING_ARTICLE.sub("", q_full)
     if not q:
         return 0.0
     best = 0.0
     for cand in candidates:
-        c = normalize(cand)
+        c_full = normalize(split_year(cand)[0], keep_article=True)
+        c = _LEADING_ARTICLE.sub("", c_full)
         if not c:
             continue
-        if c == q:
+        if c_full == q_full:
             return 1.0
+        if c == q:
+            best = max(best, ARTICLE_MATCH)
+            continue
         ratio = SequenceMatcher(None, q, c).ratio()
         # A candidate that merely appends a year/country ("Shameless US").
         if c.startswith(q + " ") or q.startswith(c + " "):
@@ -109,10 +124,28 @@ def score(
     cand_year: int | None,
     rank: int = 0,
     aliases: Iterable[str] = (),
+    others: Iterable[str] = (),
 ) -> int:
-    """Return a 0..100 confidence score. ``candidates`` are the show's own and
-    translated names; ``aliases`` count slightly less."""
-    sim = max(title_similarity(query, candidates), ALIAS_WEIGHT * title_similarity(query, aliases))
+    """Return a 0..100 confidence score; see ``score_points``."""
+    return max(0, min(100, int(round(score_points(query, year, candidates, cand_year, rank, aliases, others)))))
+
+
+def score_points(
+    query: str,
+    year: int | None,
+    candidates: Iterable[str],
+    cand_year: int | None,
+    rank: int = 0,
+    aliases: Iterable[str] = (),
+    others: Iterable[str] = (),
+) -> float:
+    """Unrounded score, for ranking. ``candidates`` are the show's own name and its
+    names in the user's languages, ``others`` its names in other languages."""
+    sim = max(
+        title_similarity(query, candidates),
+        OTHER_LANGUAGE_WEIGHT * title_similarity(query, others),
+        ALIAS_WEIGHT * title_similarity(query, aliases),
+    )
     points = sim * 85.0
     if year and cand_year:
         diff = abs(year - cand_year)
@@ -125,7 +158,7 @@ def score(
     elif not year:
         points += 5  # no year to compare: don't punish
     points -= min(rank, 10) * 0.5  # TVDB's own relevance as a tie breaker
-    return max(0, min(100, int(round(points))))
+    return points
 
 
 def year_of(value: object) -> int | None:

@@ -110,6 +110,20 @@ def test_alias_counts_a_little_less_than_a_name():
     assert matching.score("Berserk", 2016, ["Berserk in the Pioneers' Waters"], 2016, aliases=["Berserk"]) == 96
 
 
+def test_title_similarity_ignores_years_and_ranks_articles_just_below_exact():
+    assert matching.title_similarity("Berserk", ["Berserk (2016)"]) == 1.0
+    assert matching.title_similarity("Doctor Who (2005)", ["Doctor Who"]) == 1.0
+    assert matching.title_similarity("War of the Worlds", ["War of the Worlds"]) == 1.0
+    assert matching.title_similarity("War of the Worlds", ["The War of the Worlds"]) == matching.ARTICLE_MATCH
+    assert matching.title_similarity("1899", ["1899"]) == 1.0
+
+
+def test_names_in_other_languages_count_a_little_less():
+    full = matching.score_points("Prison School", 2015, ["Prison School"], 2015)
+    other = matching.score_points("Prison School", 2015, ["Prison School (MBS)"], 2015, others=["Prison School"])
+    assert full == 100 and 95 < other < 100
+
+
 def test_matching_scores():
     assert matching.normalize("The Office (US)") == "office us"
     assert matching.normalize("Amélie & Co.") == "amelie and co"
